@@ -21,6 +21,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #else
+#include <dlfcn.h>
 #include <unistd.h>
 #endif
 
@@ -44,6 +45,35 @@ static std::string ExeDir() {
     return slash == std::string::npos ? std::string() : p.substr(0, slash + 1);
 }
 
+/* The plugin's own folder (plugins/hspython/): an add-on's bundled Python runtime lives there as python/. */
+static std::string PluginDir(const void* addr) {
+    char buf[2048];
+#if defined(_WIN32)
+    HMODULE mod = nullptr;
+    if (!GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                            reinterpret_cast<LPCSTR>(addr), &mod))
+        return std::string();
+    DWORD n = GetModuleFileNameA(mod, buf, (DWORD)sizeof(buf));
+    if (n == 0 || n >= sizeof(buf)) return std::string();
+#else
+    Dl_info info;
+    if (!dladdr(addr, &info) || !info.dli_fname) return std::string();
+    const size_t len = std::strlen(info.dli_fname);
+    if (len >= sizeof(buf)) return std::string();
+    std::memcpy(buf, info.dli_fname, len + 1);
+#endif
+    std::string p(buf);
+    size_t slash = p.find_last_of("\\/");
+    return slash == std::string::npos ? std::string() : p.substr(0, slash + 1);
+}
+
+static bool HasFile(const std::string& path) {
+    FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) return false;
+    std::fclose(f);
+    return true;
+}
+
 bool Interface::Start() {
     if (g_up) return true;
     if (!Py_IsInitialized()) {
@@ -62,19 +92,25 @@ bool Interface::Start() {
         config.write_bytecode = 0;
         config.pathconfig_warnings = 0; /* no "Could not find platform independent libraries" when the runtime is beside the exe */
 
-        /* An embeddable Python beside hailstone (python/Lib/os.py next to the exe) wins,
-         * mirroring MQ2Python's zipped runtime; otherwise the interpreter's own default
-         * search (the installed Python) is used. */
-        std::string exe = ExeDir();
-        if (!exe.empty()) {
-            std::string home = exe + "python";
-            std::string probe = home + "/Lib/os.py";
-            FILE* f = std::fopen(probe.c_str(), "rb");
-            if (f) {
-                std::fclose(f);
-                PyConfig_SetBytesString(&config, &config.home, home.c_str());
+        /* A bundled Python runtime wins: python/ beside the plugin (the add-on's own runtime), then
+         * python/ beside hailstone.exe on Windows (an installation with its Python runtime there); otherwise
+         * the interpreter's own default search (the installed Python) is used. */
+        char zipname[32];
+        std::snprintf(zipname, sizeof(zipname), "python%d%d.zip", PY_MAJOR_VERSION, PY_MINOR_VERSION);
+        std::string home;
+        const std::string plugin = PluginDir(reinterpret_cast<const void*>(&Interface::Start));
+        if (!plugin.empty()) {
+            const std::string candidate = plugin + "python";
+            if (HasFile(candidate + "/" + zipname) || HasFile(candidate + "/Lib/os.py")) home = candidate;
+        }
+        if (home.empty()) {
+            const std::string exe = ExeDir();
+            if (!exe.empty()) {
+                const std::string candidate = exe + "python";
+                if (HasFile(candidate + "/" + zipname) || HasFile(candidate + "/Lib/os.py")) home = candidate;
             }
         }
+        if (!home.empty()) PyConfig_SetBytesString(&config, &config.home, home.c_str());
         wchar_t* argv0[2] = {(wchar_t*)L"hailstone", nullptr};
         PyStatus st = PyConfig_SetArgv(&config, 1, argv0);
         if (!PyStatus_Exception(st)) st = Py_InitializeFromConfig(&config);

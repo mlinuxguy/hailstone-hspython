@@ -14,8 +14,8 @@ other out-of-tree plugins such as `hailstone-nms` and `hailstone-gems`. Full usa
   repository (or pass `-DHAILSTONE_CLIENT_DIR=...`). Its `sdk/` headers and `build/_deps/imgui-src` Dear ImGui sources
   are used.
 - Python 3.10+ with development headers (`Development.Embed`). The build was developed with Python 3.13 on Windows.
-- On Windows the matching `python3xx.dll` must sit beside `hailstone.exe`; the build copies it next to the plugin for
-  local testing, but the client loads plugins from `plugins/` and resolves the runtime DLL from the game folder.
+- On Windows the matching `python3xx.dll` must be beside `hailstone.exe` (the plugin's folder also works). The
+  release package carries the plugin only, so a player without Python 3.13 installed needs that runtime placed there.
 
 ## Build
 
@@ -28,7 +28,9 @@ cmake --install build --prefix ../hailstone-client/build/hailstone --component h
 ```
 
 The output is `build/hspython/hspython.dll` (`.so`/`.dylib` on Linux/macOS). Install places it in
-`plugins/hspython/` with the SDK and ImGui licence notices.
+`plugins/hspython/` with the SDK and ImGui licence notices. `tools/release.sh <version>` builds the current platform,
+packs the add-on with the client's `tools/make_addon.py`, and signs `hailstone-addon.txt` with
+`~/hailstone-keys/author.key`.
 
 ## Use
 

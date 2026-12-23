@@ -50,6 +50,9 @@ add_library(hspython MODULE
 target_include_directories(hspython PRIVATE "${HAILSTONE_SDK_DIR}" src)
 target_compile_features(hspython PRIVATE cxx_std_20)
 target_link_libraries(hspython PRIVATE Python3::Python hspython_imgui)
+if(NOT WIN32)
+  target_link_libraries(hspython PRIVATE ${CMAKE_DL_LIBS})
+endif()
 set_target_properties(hspython PROPERTIES
   PREFIX ""
   CXX_VISIBILITY_PRESET hidden
