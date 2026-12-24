@@ -56,6 +56,22 @@ static bool SameOrInside(const std::string& root_key, const std::string& file_ke
            file_key[root_key.size()] == '/';
 }
 
+static bool EndsWithKey(const std::string& key, const char* suffix) {
+    const size_t n = std::strlen(suffix);
+    return key.size() > n && key.compare(key.size() - n, n, suffix) == 0;
+}
+
+/* Extension-module suffixes (the modules importlib/ExtensionFileLoader can load). */
+static bool IsExtensionSuffixKey(const std::string& key) {
+    return EndsWithKey(key, ".pyd") || EndsWithKey(key, ".so");
+}
+
+/* Any native library suffix: import/load events naming one of these are refused
+ * unless the file is part of the Python runtime itself. */
+static bool IsNativeSuffixKey(const std::string& key) {
+    return IsExtensionSuffixKey(key) || EndsWithKey(key, ".dll");
+}
+
 static bool IsWindowsDeviceName(std::string_view name) {
     // CON, PRN, AUX, NUL, COM0-9, LPT0-9, optionally with an extension.
     size_t dot = name.find('.');
@@ -173,14 +189,28 @@ static bool CheckPath(const Script* s, std::string given, bool write, std::strin
         if (SameOrInside(r, key)) return true;
     }
     // In a flat embedded layout extension modules sit beside other runtime files;
-    // permit only the *.pyd files directly in such a sys.path directory.
+    // permit only the *.pyd/*.so extension modules directly in such a sys.path directory.
     for (const auto& d : g_runtime_ext_dirs) {
-        if (SameOrInside(d, key) && key.size() > 4 && key.compare(key.size() - 4, 4, ".pyd") == 0 &&
-            key.find('/', d.size() + 1) == std::string::npos) {
+        if (SameOrInside(d, key) && IsExtensionSuffixKey(key) && key.find('/', d.size() + 1) == std::string::npos) {
             return true;
         }
     }
     why = "outside the script folders and mq.config_dir()";
+    return false;
+}
+
+/* True when the canonical path names a native module that belongs to the Python runtime.
+ * Scripts may load the runtime's own extension modules, but never anything a script can
+ * write (mq.config_dir()) or place on sys.path itself. */
+static bool IsRuntimeNativePath(const std::string& key) {
+    for (const auto& r : g_runtime_roots) {
+        if (SameOrInside(r, key)) return true;
+    }
+    for (const auto& d : g_runtime_ext_dirs) {
+        if (SameOrInside(d, key) && IsExtensionSuffixKey(key) && key.find('/', d.size() + 1) == std::string::npos) {
+            return true;
+        }
+    }
     return false;
 }
 
@@ -332,6 +362,8 @@ static bool IsBlockedEvent(const char* event) {
         "os.system", "os.exec", "os.spawn", "os.posix_spawn", "os.fork", "os.forkpty",
         "os.kill", "os.killpg", "os.startfile", "os.add_dll_directory",
         "subprocess.Popen", "pty.spawn", "sys.addaudithook", "sys.settrace",
+        /* SQLite can dlopen arbitrary shared libraries through load_extension(). */
+        "sqlite3.load_extension", "sqlite3.enable_load_extension",
     };
     for (const char* e : kExact)
         if (std::strcmp(event, e) == 0) return true;
@@ -370,6 +402,24 @@ static int AuditHook(const char* event, PyObject* args, void*) {
             std::string msg = "HSPython sandbox: import of '" + mod + "' is not allowed";
             PyErr_SetString(PyExc_PermissionError, msg.c_str());
             return -1;
+        }
+        /* A native extension emits a second `import` event carrying the resolved file path
+         * (the first finder event has None). Refuse real load events outside the runtime:
+         * otherwise a script can write a .pyd into mq.config_dir(), put that folder on
+         * sys.path and import it, running native code with no sandbox at all. */
+        if (PyTuple_GET_SIZE(args) > 1) {
+            PyObject* path_obj = PyTuple_GET_ITEM(args, 1);
+            std::string filename;
+            if (path_obj && path_obj != Py_None && !ArgIsInt(path_obj) && PtToString(path_obj, filename) &&
+                !filename.empty()) {
+                const std::string key = Canonical(fs::path(filename));
+                if (IsNativeSuffixKey(key) && !IsRuntimeNativePath(key)) {
+                    std::string msg = "HSPython sandbox: loading native module '" + mod +
+                                      "' is not allowed (" + filename + ")";
+                    PyErr_SetString(PyExc_PermissionError, msg.c_str());
+                    return -1;
+                }
+            }
         }
         return 0;
     }
@@ -421,7 +471,8 @@ static const char* const kSandboxBootstrap =
     "    except Exception:\n"
     "        pass\n"
     "    return _mq_thread_entry\n"
-    "_mq_threading._start_new_thread = _mq_wrap_thread(_mq_threading._start_new_thread)\n"
+    "if hasattr(_mq_threading, '_start_new_thread'):\n"
+    "    _mq_threading._start_new_thread = _mq_wrap_thread(_mq_threading._start_new_thread)\n"
     "if hasattr(_mq_threading, '_start_joinable_thread'):\n"
     "    _mq_threading._start_joinable_thread = _mq_wrap_thread(_mq_threading._start_joinable_thread)\n"
     "for _mq_n in ('start_new_thread', 'start_new', 'start_joinable_thread'):\n"
@@ -450,19 +501,20 @@ static void CollectRuntimeRoots() {
         if (!fs::is_directory(p, ec)) continue;
         const std::string name = PathKey(p.filename().generic_string());
         const bool looks_lib = fs::is_regular_file(p / "os.py", ec);
-        if (looks_lib || name == "dlls" || name == "site-packages" || name == "dist-packages") {
+        if (looks_lib || name == "dlls" || name == "lib-dynload" || name == "site-packages" ||
+            name == "dist-packages") {
             g_runtime_roots.push_back(Canonical(p));
             if (looks_lib) {
                 const fs::path dlls = p.parent_path() / "DLLs";
                 if (fs::is_directory(dlls, ec)) g_runtime_roots.push_back(Canonical(dlls));
             }
         } else {
-            // Flat embedded layout: extension modules (*.pyd) directly in this
+            // Flat embedded layout: extension modules (*.pyd/*.so) directly in this
             // sys.path directory; allow only those files, never sibling data.
             for (fs::directory_iterator it(p, fs::directory_options::skip_permission_denied, ec), end;
                  !ec && it != end; it.increment(ec)) {
                 if (it->is_regular_file(ec) &&
-                    PathKey(it->path().extension().generic_string()) == ".pyd") {
+                    IsExtensionSuffixKey(PathKey(it->path().generic_string()))) {
                     g_runtime_ext_dirs.push_back(Canonical(p));
                     break;
                 }

@@ -678,19 +678,21 @@ void ImguiShutdown() {
         return;
     }
     PyGILState_STATE gil = PyGILState_Ensure();
-    TrustedScope trusted;
     std::vector<PyObject*> dropped;
     {
         std::lock_guard<std::mutex> lk(g_win_mu);
         for (auto& w : g_windows) dropped.push_back(w.fn);
         g_windows.clear();
     }
+    /* No TrustedScope: dropping callback closures can run script finalisers, which must
+     * stay under the fail-closed audit hook even during plugin shutdown. */
     for (PyObject* fn : dropped) Py_XDECREF(fn);
     PyGILState_Release(gil);
 }
 
 void LogDrawError(const char* name) {
-    TrustedScope trusted;
+    // Caller keeps tl_script set to the failing callback's owner, so formatting the
+    // exception (custom __str__) and releasing it stay under the script's sandbox.
     PyObject *type = nullptr, *value = nullptr, *tb = nullptr;
     PyErr_Fetch(&type, &value, &tb);
     PyErr_NormalizeException(&type, &value, &tb);
@@ -781,9 +783,9 @@ extern "C" HAILSTONE_EXPORT void OnUpdateImGui(void) {
     if (!ctx) return;
 
     PyGILState_STATE gil = PyGILState_Ensure();
-    /* Client-thread interpreter work: each draw callback is attributed to its script below;
-     * the plumbing between callbacks (error logging etc.) counts as trusted plugin code. */
-    TrustedScope trusted;
+    /* Do not mark the refresh trusted: callbacks, their return values, exception
+     * formatting and dropped callback objects all run script code and are attributed to
+     * the owning script below. */
     struct Entry {
         std::string name;
         PyObject* fn;
@@ -805,8 +807,6 @@ extern "C" HAILSTONE_EXPORT void OnUpdateImGui(void) {
         tl_script = e.owner;
         tl_thread_owned = false;
         PyObject* r = PyObject_CallNoArgs(e.fn);
-        tl_script = prev_script;
-        tl_thread_owned = prev_owned;
         if (!r) {
             LogDrawError(e.name.c_str());
             /* Drop the failing callback so the error is not logged every refresh. */
@@ -825,8 +825,18 @@ extern "C" HAILSTONE_EXPORT void OnUpdateImGui(void) {
         } else {
             Py_DECREF(r);
         }
+        tl_script = prev_script;
+        tl_thread_owned = prev_owned;
     }
     tl_in_draw = false;
-    for (const Entry& e : entries) Py_DECREF(e.fn);
+    for (const Entry& e : entries) {
+        Script* prev_script = tl_script;
+        bool prev_owned = tl_thread_owned;
+        tl_script = e.owner;
+        tl_thread_owned = false;
+        Py_DECREF(e.fn);
+        tl_script = prev_script;
+        tl_thread_owned = prev_owned;
+    }
     PyGILState_Release(gil);
 }

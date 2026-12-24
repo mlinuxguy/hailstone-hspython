@@ -132,7 +132,10 @@ Python scripts follow the same rules as Lua scripts:
   `winreg`, `http`/`urllib`, and the matching `os` process/network calls. The sandbox is a CPython audit
   hook installed for the life of the interpreter. The standard library, extension modules (`DLLs`),
   `site-packages` and stdlib zip files from `sys.path` are readable so ordinary modules like `re`,
-  `json` and `configparser` work; the rest of the game folder is not.
+  `json` and `configparser` work; the rest of the game folder is not. Native extension modules
+  (`.pyd`/`.so`/`.dll`) are loaded only from those runtime folders: a script cannot import a native
+  module it wrote to `mq.config_dir()` or anywhere else it can reach. Threads a script starts inherit
+  its sandbox context, and `atexit` handlers and `__del__` finalisers stay sandboxed at shutdown.
 
 ## Drawing with Dear ImGui
 

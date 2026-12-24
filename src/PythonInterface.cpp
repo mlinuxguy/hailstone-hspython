@@ -153,7 +153,9 @@ void Interface::Stop() {
         g_main = nullptr;
     }
     if (Py_IsInitialized()) {
-        TrustedScope trusted; /* interpreter teardown is plugin code, not script code */
+        /* Do NOT mark this trusted: run atexit handlers and __del__ finalisers inside
+         * Py_FinalizeEx through the normal fail-closed audit hook. They belong to scripts,
+         * so any audited operation (os.system, writing files, loading a library) is refused. */
         Py_FinalizeEx();
     }
 }

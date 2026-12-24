@@ -365,12 +365,10 @@ void RunScriptThread(Script* s) {
     ClearHandlers(s);
     ImguiScriptEnd(s);
     tl_script = nullptr;
-    {
-        /* Anything the interpreter runs from here on (pending calls, GC finalisers) is
-         * plugin teardown, not script code. */
-        TrustedScope trusted;
-        PyGILState_Release(gil);
-    }
+    /* Release the GIL without the trusted bit: anything the interpreter runs from here
+     * (pending calls, GC finalisers from this thread state) is still script code and must
+     * stay under the fail-closed audit hook, not escape as plugin teardown. */
+    PyGILState_Release(gil);
 }
 
 } // namespace pyhost
