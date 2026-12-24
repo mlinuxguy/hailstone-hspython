@@ -1,15 +1,23 @@
 #!/usr/bin/env python3
-"""Stage a Windows Python 3.x runtime for the HSPython add-on package.
+"""Stage a CPython 3.x runtime for the HSPython add-on package.
 
-The plugin delay-loads python3XY.dll from python/ beside itself, so the release package carries:
+On Windows the plugin delay-loads python3XY.dll from python/ beside itself, so the release package carries:
 
     python/python3XY.dll, python3.dll, vcruntime140*.dll, LICENSE.txt
     python/python3XY.zip     the standard library (no tests, tkinter, idlelib, ensurepip, site-packages)
     python/DLLs/             extension modules (*.pyd) and the DLLs they need
 
+On Linux the plugin looks for libpython through $ORIGIN/python/lib and uses an install layout under python/:
+
+    python/lib/libpythonX.Y.so.1.0
+    python/pythonXY.zip      the standard library (no tests, tkinter, idlelib, ensurepip, site-packages)
+    python/lib/pythonX.Y/lib-dynload/  extension modules (no Tk/Tcl or curses modules)
+    python/LICENSE.txt       the PSF licence
+
 Usage: tools/bundle_runtime.py <installed-python-prefix> <out-dir> [--with-tests]
 
-An installed Windows CPython prefix (the one CMake built against) works: its python3XY.dll identifies the version.
+An installed CPython prefix (the one CMake built against) works: its python3XY.dll or libpythonX.Y.so.1.0 identifies
+the version and the platform to stage for.
 """
 
 import os
@@ -30,6 +38,10 @@ SKIP_LIB_DIRS = {
 # Extension modules that pull in Tk, Tcl or the test suite; they cost size and are never used by macros.
 SKIP_PYD_PREFIXES = ("_tkinter", "_test", "_ctypes_test", "tcl", "tk")
 SKIP_DLL_PREFIXES = ("tcl", "tk", "python3", "python_lib", "vcruntime", "ucrtbase", "api-ms-")
+# Linux lib-dynload modules that pull in Tk/Tcl or ncurses, which the bundle does not carry.
+SKIP_SO_PREFIXES = ("_tkinter", "_test", "_ctypes_test", "_curses", "tcl", "tk")
+# Python files/data a macro runtime may import from the standard library.
+KEEP_SUFFIXES = (".py", ".txt", ".dat", ".json", ".cfg", ".pyi")
 
 
 def die(msg):
@@ -60,6 +72,92 @@ def copy(src, dst):
     return True
 
 
+def find_linux_runtime(prefix):
+    lib = os.path.join(prefix, "lib")
+    matches = []
+    if os.path.isdir(lib):
+        for name in os.listdir(lib):
+            m = re.fullmatch(r"libpython(\d)\.(\d+)\.so\.1\.0", name.lower())
+            if m:
+                matches.append((int(m.group(1)), int(m.group(2)), name))
+    if not matches:
+        die("no lib/libpythonXY.so.1.0 in %s (give an installed Linux CPython prefix)" % prefix)
+    matches.sort()
+    major, minor, name = matches[-1]
+    if major != 3 or minor < 10:
+        die("%s is Python %d.%d; HSPython needs 3.10+" % (prefix, major, minor))
+    return major, minor, name
+
+
+def bundle_linux(prefix, out, with_tests):
+    major, minor, soname = find_linux_runtime(prefix)
+    tag = "%d.%d" % (major, minor)
+    src_lib = os.path.join(prefix, "lib", "python" + tag)
+    if not os.path.isdir(src_lib):
+        die("%s has no lib/python%s/ (bundle from an installed prefix)" % (prefix, tag))
+    if not os.path.isfile(os.path.join(src_lib, "os.py")):
+        die("%s has no lib/python%s/os.py" % (prefix, tag))
+
+    if os.path.isdir(out):
+        shutil.rmtree(out)
+    os.makedirs(os.path.join(out, "lib"))
+
+    copy(os.path.join(prefix, "lib", soname), os.path.join(out, "lib", soname))
+    if not os.path.isfile(os.path.join(out, "lib", soname)):
+        die("%s/lib/%s vanished" % (prefix, soname))
+
+    # The standard library travels as pythonXY.zip beside lib/: the add-on package may hold libraries and data,
+    # not loose .py programs (make_addon.py), and zipimport imports the stdlib without unpacking it.
+    dst_dyn = os.path.join(out, "lib", "python" + tag, "lib-dynload")
+    zpath = os.path.join(out, "python%d%d.zip" % (major, minor))
+    skip = set(d.lower() for d in SKIP_LIB_DIRS) if not with_tests else {"__pycache__", "site-packages", "dist-packages"}
+    skip.update({"__pycache__", "site-packages", "dist-packages", "lib-dynload"})
+    count = 0
+    with zipfile.ZipFile(zpath, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as z:
+        for root, dirs, files in os.walk(src_lib):
+            rel_root = os.path.relpath(root, src_lib).replace(os.sep, "/")
+            rel_root = "" if rel_root == "." else rel_root
+            dirs[:] = sorted(d for d in dirs
+                             if d.lower() != "__pycache__"
+                             and (rel_root + "/" + d if rel_root else d).lower() not in skip
+                             and d.lower() not in skip
+                             and not (rel_root == "" and d.lower().startswith("config-")))
+            for f in sorted(files):
+                low = f.lower()
+                if low.endswith((".pyc", ".pyo")) or not low.endswith(KEEP_SUFFIXES):
+                    continue
+                src = os.path.join(root, f)
+                arc = (rel_root + "/" + f) if rel_root else f
+                z.write(src, arc)
+                count += 1
+
+    # Extension modules: skip Tk/Tcl and curses, whose shared libraries the bundle does not carry.
+    src_dyn = os.path.join(src_lib, "lib-dynload")
+    n_dyn = 0
+    if os.path.isdir(src_dyn):
+        os.makedirs(dst_dyn, exist_ok=True)
+        for name in sorted(os.listdir(src_dyn)):
+            low = name.lower()
+            if not low.endswith(".so") or low.startswith(SKIP_SO_PREFIXES):
+                continue
+            copy(os.path.join(src_dyn, name), os.path.join(dst_dyn, name))
+            n_dyn += 1
+
+    licence = os.path.join(src_lib, "LICENSE.txt")
+    copy(licence, os.path.join(out, "LICENSE.txt"))
+    if not os.path.isfile(os.path.join(out, "LICENSE.txt")):
+        die("%s not found (PSF licence)" % licence)
+
+    total = 0
+    files = 0
+    for root, _dirs, names in os.walk(out):
+        for f in names:
+            total += os.path.getsize(os.path.join(root, f))
+            files += 1
+    print("bundle_runtime: Python %s (linux) -> %s: %d stdlib files, %d extensions, %d files %.1f MiB"
+          % (tag, out, count, n_dyn, files, total / 1048576.0))
+
+
 def main():
     args = [a for a in sys.argv[1:] if not a.startswith("--")]
     with_tests = "--with-tests" in sys.argv[1:]
@@ -68,6 +166,8 @@ def main():
     prefix, out = os.path.abspath(args[0]), os.path.abspath(args[1])
     if not os.path.isdir(prefix):
         die("not a directory: %s" % prefix)
+    if not any(re.fullmatch(r"python\d+\.dll", name.lower()) for name in os.listdir(prefix)):
+        return bundle_linux(prefix, out, with_tests)
     major, minor, dll = find_runtime_dll(prefix)
     tag = "%d%d" % (major, minor)
     if not os.path.isdir(os.path.join(prefix, "Lib")):

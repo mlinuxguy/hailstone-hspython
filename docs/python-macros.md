@@ -7,11 +7,13 @@ mirror MQ2Python's `/mqpython`.
 
 HSPython is an add-on plugin built from its own repository against the client's `sdk/` and Dear ImGui
 1.93.0 sources. The add-on manager installs it into `plugins/hspython/` (`hspython.dll`, `.so` or
-`.dylib`). The build needs Python 3.10 or newer with development headers (`Development.Embed`). On
-Windows the release package carries the Python 3.13 x64 runtime in `python/` beside the plugin and the
-plugin delay-loads `python3xx.dll` from there, so nothing is needed beside `hailstone.exe`; a `python/`
-folder beside `hailstone.exe` is still used when the package does not carry one. See the repository `README.md`
-for the standalone CMake command.
+`.dylib`). The build needs Python 3.10 or newer with development headers (`Development.Embed`). Release
+packages carry their Python runtime in `python/` beside the plugin and need nothing beside `hailstone.exe`:
+on Windows the package holds the Python 3.13 x64 runtime and the plugin delay-loads `python3xx.dll` from
+there; on Linux arm64 the package holds an install layout (`lib/libpython3.14.so`, the zipped stdlib
+`python314.zip`, and native extensions in `lib/python3.14/lib-dynload/`) and the plugin finds the runtime
+through its `$ORIGIN/python/lib` RUNPATH. A `python/` folder beside `hailstone.exe` is
+still used when the package does not carry one. See the repository `README.md` for the standalone CMake command.
 
 ## Running a macro
 
@@ -130,8 +132,8 @@ Python scripts follow the same rules as Lua scripts:
 - Everything else is refused with `PermissionError`, including paths reached through links or other
   spellings, writes outside the script's folder, imports of `subprocess`, `socket`, `ctypes`, `msvcrt`,
   `winreg`, `http`/`urllib`, and the matching `os` process/network calls. The sandbox is a CPython audit
-  hook installed for the life of the interpreter. The standard library, extension modules (`DLLs`),
-  `site-packages` and stdlib zip files from `sys.path` are readable so ordinary modules like `re`,
+  hook installed for the life of the interpreter. The standard library, extension modules (`DLLs` on Windows,
+  `lib-dynload` on Linux), `site-packages` and stdlib zip files from `sys.path` are readable so ordinary modules like `re`,
   `json` and `configparser` work; the rest of the game folder is not. Native extension modules
   (`.pyd`/`.so`/`.dll`) are loaded only from those runtime folders: a script cannot import a native
   module it wrote to `mq.config_dir()` or anywhere else it can reach. Threads a script starts inherit

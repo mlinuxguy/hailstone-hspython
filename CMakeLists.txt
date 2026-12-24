@@ -8,7 +8,7 @@
 # HAILSTONE_CLIENT_DIR is a checkout of hailstone-client that has been configured once (its build/_deps/imgui-src
 # holds the client's Dear ImGui sources); the client's sdk/ is the only part of its code the plugin compiles against.
 cmake_minimum_required(VERSION 3.24)
-project(hspython VERSION 0.1.2 LANGUAGES CXX)
+project(hspython VERSION 0.1.3 LANGUAGES CXX)
 
 set(HAILSTONE_CLIENT_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../hailstone-client" CACHE PATH
     "A checkout of hailstone-client (its sdk/ and its Dear ImGui 1.93.0 sources)")
@@ -64,6 +64,13 @@ if(WIN32)
 endif()
 if(NOT WIN32)
   target_link_libraries(hspython PRIVATE ${CMAKE_DL_LIBS})
+endif()
+if(UNIX AND NOT APPLE)
+  # The Linux release package bundles CPython under plugins/hspython/python/; the plugin finds its libpython through
+  # this RUNPATH. Without a bundle beside it the loader falls back to the system libpython (a from-source install).
+  set_target_properties(hspython PROPERTIES
+    BUILD_WITH_INSTALL_RPATH ON
+    INSTALL_RPATH "$ORIGIN/python/lib")
 endif()
 set_target_properties(hspython PROPERTIES
   PREFIX ""

@@ -14,10 +14,11 @@ other out-of-tree plugins such as `hailstone-nms` and `hailstone-gems`. Full usa
   repository (or pass `-DHAILSTONE_CLIENT_DIR=...`). Its `sdk/` headers and `build/_deps/imgui-src` Dear ImGui sources
   are used.
 - Python 3.10+ with development headers (`Development.Embed`) to build. The build is tested with Python 3.13 on
-  Windows and Python 3.14 on Linux ARM64 (aarch64). On Linux the plugin links the system `libpython3.x` shared
-  library, so the matching runtime package must be installed. The Windows release package bundles its Python runtime
-  in `python/` beside the plugin, and the plugin delay-loads `python3xy.dll` from there, so players need no separate
-  Python install.
+  Windows and Python 3.14 on Linux ARM64 (aarch64). Release packages carry their Python runtime in `python/` beside
+  the plugin: Windows delay-loads `python3xy.dll` from there, and the Linux plugin finds the bundled
+  `libpython3.x.so` through its `$ORIGIN/python/lib` RUNPATH, so players need no separate Python install. A
+  from-source Linux build without a bundled runtime links the system `libpython3.x` and needs the matching runtime
+  package installed.
 
 ## Build
 
@@ -32,9 +33,11 @@ cmake --install build --prefix ../hailstone-client/build/hailstone --component h
 The output is `build/hspython/hspython.dll` (`.so`/`.dylib` on Linux/macOS). Install places it in
 `plugins/hspython/` with the SDK and ImGui licence notices. On Linux, install the plugin as
 `plugins/hspython/hspython.so` beside the client, and put Python scripts under `scripts/python/` beside it
-(`scripts/python/ClickyList.py`, etc.). `tools/release.sh <version>` builds the current platform,
-packs the add-on with the client's `tools/make_addon.py`, and signs `hailstone-addon.txt` with
-`~/hailstone-keys/author.key`.
+(`scripts/python/ClickyList.py`, etc.). `tools/release.sh <version>` builds the current platform, stages its
+bundled Python runtime, packs the add-on with the client's `tools/make_addon.py`, and signs `hailstone-addon.txt`
+with `~/hailstone-keys/author.key`. `tools/release.sh manifest <version> windows-x64=<stage-or-zip>
+linux-arm64=<stage-or-zip>` combines packages built on different machines into one signed multi-platform release;
+`tools/release.sh package <version>` builds and packs without signing on a host that does not hold the key.
 
 ## Use
 

@@ -75,6 +75,19 @@ static bool HasFile(const std::string& path) {
     return true;
 }
 
+/* Is candidate a bundled runtime home? Windows packages carry pythonXY.zip (or Lib/os.py); POSIX packages carry an
+ * install layout, lib/pythonX.Y/os.py. */
+static bool IsBundledHome(const std::string& candidate, const char* zipname) {
+    if (HasFile(candidate + "/" + zipname) || HasFile(candidate + "/Lib/os.py")) return true;
+#if !defined(_WIN32)
+    char path[64];
+    std::snprintf(path, sizeof(path), "lib/python%d.%d/os.py", PY_MAJOR_VERSION, PY_MINOR_VERSION);
+    return HasFile(candidate + "/" + path);
+#else
+    return false;
+#endif
+}
+
 bool Interface::Start() {
     if (g_up) return true;
     if (!Py_IsInitialized()) {
@@ -102,21 +115,41 @@ bool Interface::Start() {
         const std::string plugin = PluginDir(reinterpret_cast<const void*>(&Interface::Start));
         if (!plugin.empty()) {
             const std::string candidate = plugin + "python";
-            if (HasFile(candidate + "/" + zipname) || HasFile(candidate + "/Lib/os.py")) home = candidate;
+            if (IsBundledHome(candidate, zipname)) home = candidate;
         }
         if (home.empty()) {
             const std::string exe = ExeDir();
             if (!exe.empty()) {
                 const std::string candidate = exe + "python";
-                if (HasFile(candidate + "/" + zipname) || HasFile(candidate + "/Lib/os.py")) home = candidate;
+                if (IsBundledHome(candidate, zipname)) home = candidate;
             }
         }
         if (!home.empty()) {
+#if defined(__linux__)
+            /* The client loads plugins RTLD_LOCAL, so the libpython this plugin links through NEEDED stays out of the
+             * global symbol scope; extension modules in lib-dynload/ resolve Python symbols from the global scope.
+             * Promote the bundled library before the interpreter starts (a second dlopen of the loaded object). */
+            {
+                char libname[64];
+                std::snprintf(libname, sizeof(libname), "/lib/libpython%d.%d.so.1.0", PY_MAJOR_VERSION, PY_MINOR_VERSION);
+                void* promoted = dlopen((home + libname).c_str(), RTLD_NOW | RTLD_GLOBAL);
+                if (!promoted) std::fprintf(stderr, "HSPython: cannot promote %s%s: %s\n", home.c_str(), libname, dlerror());
+            }
+#endif
             PyConfig_SetBytesString(&config, &config.home, home.c_str());
-            /* Explicit search path: the add-on's runtime is a zipped stdlib plus DLLs/ beside python3xx.dll, and
-             * DLLs/ is not necessarily adjacent to the executable the way a normal Windows install is. */
+            /* Explicit search path: the add-on's runtime is not adjacent to the executable the way a normal install
+             * is. Windows: a zipped stdlib plus DLLs/ beside python3xx.dll. POSIX: an install layout, lib/pythonX.Y
+             * and its lib-dynload/ beside the bundled libpython (found through the plugin's $ORIGIN/python/lib
+             * RUNPATH). */
             config.module_search_paths_set = 1;
+#if defined(_WIN32)
             const char* subdirs[] = {zipname, "Lib", "DLLs"};
+#else
+            char stdlib[32], dynload[64];
+            std::snprintf(stdlib, sizeof(stdlib), "lib/python%d.%d", PY_MAJOR_VERSION, PY_MINOR_VERSION);
+            std::snprintf(dynload, sizeof(dynload), "%s/lib-dynload", stdlib);
+            const char* subdirs[] = {zipname, stdlib, dynload};
+#endif
             for (const char* sub : subdirs) {
                 std::string entry = home + "/" + sub;
                 wchar_t* wide = Py_DecodeLocale(entry.c_str(), nullptr);
