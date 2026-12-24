@@ -135,8 +135,9 @@ Python scripts follow the same rules as Lua scripts:
   hook installed for the life of the interpreter. The standard library, extension modules (`DLLs` on Windows,
   `lib-dynload` on Linux), `site-packages` and stdlib zip files from `sys.path` are readable so ordinary modules like `re`,
   `json` and `configparser` work; the rest of the game folder is not. Native extension modules
-  (`.pyd`/`.so`/`.dll`) are loaded only from those runtime folders: a script cannot import a native
-  module it wrote to `mq.config_dir()` or anywhere else it can reach. Threads a script starts inherit
+  are loaded only from those runtime folders: any file-backed import outside them is refused
+  regardless of the file name, so a script cannot load a native module it wrote to `mq.config_dir()`
+  (even under an innocent name like `.dat`) or anywhere else it can reach. Threads a script starts inherit
   its sandbox context, and `atexit` handlers and `__del__` finalisers stay sandboxed at shutdown.
 
 ## Drawing with Dear ImGui

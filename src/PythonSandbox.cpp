@@ -66,12 +66,6 @@ static bool IsExtensionSuffixKey(const std::string& key) {
     return EndsWithKey(key, ".pyd") || EndsWithKey(key, ".so");
 }
 
-/* Any native library suffix: import/load events naming one of these are refused
- * unless the file is part of the Python runtime itself. */
-static bool IsNativeSuffixKey(const std::string& key) {
-    return IsExtensionSuffixKey(key) || EndsWithKey(key, ".dll");
-}
-
 static bool IsWindowsDeviceName(std::string_view name) {
     // CON, PRN, AUX, NUL, COM0-9, LPT0-9, optionally with an extension.
     size_t dot = name.find('.');
@@ -404,16 +398,18 @@ static int AuditHook(const char* event, PyObject* args, void*) {
             return -1;
         }
         /* A native extension emits a second `import` event carrying the resolved file path
-         * (the first finder event has None). Refuse real load events outside the runtime:
-         * otherwise a script can write a .pyd into mq.config_dir(), put that folder on
-         * sys.path and import it, running native code with no sandbox at all. */
+         * (the first finder event has None). Refuse every file-backed import outside the
+         * runtime, regardless of the file name: ExtensionFileLoader/LoadLibraryEx accept any
+         * path, so a script can write a native module into mq.config_dir() under an innocent
+         * name and load it with ExtensionFileLoader. Ordinary .py imports never carry a file
+         * in this event. */
         if (PyTuple_GET_SIZE(args) > 1) {
             PyObject* path_obj = PyTuple_GET_ITEM(args, 1);
             std::string filename;
             if (path_obj && path_obj != Py_None && !ArgIsInt(path_obj) && PtToString(path_obj, filename) &&
                 !filename.empty()) {
                 const std::string key = Canonical(fs::path(filename));
-                if (IsNativeSuffixKey(key) && !IsRuntimeNativePath(key)) {
+                if (!IsRuntimeNativePath(key)) {
                     std::string msg = "HSPython sandbox: loading native module '" + mod +
                                       "' is not allowed (" + filename + ")";
                     PyErr_SetString(PyExc_PermissionError, msg.c_str());

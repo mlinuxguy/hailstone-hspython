@@ -31,7 +31,7 @@
 #include <thread>
 #include <vector>
 
-#define HSPYTHON_VERSION "0.1.3"
+#define HSPYTHON_VERSION "0.1.4"
 
 /* The client's host API table, captured in InitializePlugin. */
 extern const PluginHostApi* g_host;
