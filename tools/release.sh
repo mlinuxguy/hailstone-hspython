@@ -6,7 +6,8 @@
 #
 # Environment:
 #   HAILSTONE_CLIENT  client checkout (default ../hailstone-client)
-#   PYTHON_ROOT  Python 3.10+ prefix for CMake FindPython3 (optional; otherwise CMake's default search)
+#   PYTHON_ROOT  Python 3.13 x64 prefix for CMake FindPython3 (optional; otherwise CMake's default search)
+#   PYTHON_RUNTIME  installed Python 3.13 x64 prefix whose runtime is bundled in a Windows package (default PYTHON_ROOT)
 #   CMAKE  cmake executable (default: cmake on PATH)
 #   HAILSTONE_SIGN  hailstone_sign executable (default: client build folder)
 #   ADDON_KEY  signing key (default ~/hailstone-keys/author.key; create once with: hailstone_sign keygen)
@@ -63,16 +64,28 @@ if [ ! -f "$libpath" ]; then
   exit 1
 fi
 cp "$libpath" "$stage/"
-# The package carries the plugin library only; a player needs the matching Python runtime beside hailstone.exe
-# (or beside the plugin), not inside the add-on zip (the client's plugin packages allow one library, bundles aside).
+# Windows packages carry their Python runtime in python/ beside the plugin: the plugin delay-loads python3XY.dll from
+# there, so a player needs nothing beside hailstone.exe. The runtime comes from an installed CPython 3.13 x64 prefix
+# of the same version the plugin was built against (PYTHON_RUNTIME, defaulting to PYTHON_ROOT).
+bundles=()
+if [ "$platform" = windows-x64 ]; then
+  runtime=${PYTHON_RUNTIME:-${PYTHON_ROOT:-}}
+  if [ -z "$runtime" ]; then
+    echo "set PYTHON_RUNTIME (or PYTHON_ROOT) to an installed Python 3.13 x64 prefix to bundle the runtime" >&2
+    exit 1
+  fi
+  python3 "$(native "$here")/tools/bundle_runtime.py" "$(native "$runtime")" "$(native "$stage")/python"
+  bundles=(--bundles "python=native")
+fi
 
 python3 "$(native "$client")/tools/make_addon.py" \
   --name hspython --kind plugin --version "$version" \
   --caps "read,commands,target,actions,move,chat,events,ui" \
   --required-tlos none --suggested-tlos none \
   --platform "$platform=$(native "$stage")" \
+  ${bundles[@]+"${bundles[@]}"} \
   --author "mlinuxguy" \
-  --description "Run Python macros in Hailstone: embedded CPython with mq and imgui modules beside Lua scripts." \
+  --description "Run Python macros in Hailstone: embedded CPython with mq and imgui modules beside Lua scripts. Windows x64 only for now." \
   --min-client "0.7.8-beta" \
   --out "$(native "$out")"
 

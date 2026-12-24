@@ -34,6 +34,47 @@ std::atomic<uint64_t> g_lend_epoch{0};
 thread_local bool tl_in_tick = false;
 thread_local uint64_t tl_grant = 0;
 thread_local Script* tl_script = nullptr;
+thread_local bool tl_thread_owned = false;
+
+static const char* const kOwnerCapsule = "hspython.ScriptOwner";
+
+static void OwnerTokenDestroy(PyObject* cap) {
+    if (!PyCapsule_IsValid(cap, kOwnerCapsule)) return;
+    Script* s = static_cast<Script*>(PyCapsule_GetPointer(cap, kOwnerCapsule));
+    if (s) s->child_threads.fetch_sub(1, std::memory_order_acq_rel);
+}
+
+PyObject* ThreadOwnerToken() {
+    if (!tl_script) Py_RETURN_NONE;
+    tl_script->child_threads.fetch_add(1, std::memory_order_acq_rel);
+    PyObject* cap = PyCapsule_New(tl_script, kOwnerCapsule, OwnerTokenDestroy);
+    if (!cap) tl_script->child_threads.fetch_sub(1, std::memory_order_acq_rel);
+    return cap;
+}
+
+bool BindThreadOwner(PyObject* token) {
+    if (!token || token == Py_None) return true;
+    if (!PyCapsule_IsValid(token, kOwnerCapsule)) {
+        PyErr_SetString(PyExc_TypeError, "invalid script thread token");
+        return false;
+    }
+    Script* s = static_cast<Script*>(PyCapsule_GetPointer(token, kOwnerCapsule));
+    if (!s) return false;
+    if (tl_script == s) return true;
+    if (tl_script) {
+        PyErr_SetString(PyExc_RuntimeError, "this thread already belongs to another script");
+        return false;
+    }
+    tl_script = s;
+    tl_thread_owned = true;
+    return true;
+}
+
+void UnbindThreadOwner() {
+    if (!tl_thread_owned) return;
+    tl_script = nullptr;
+    tl_thread_owned = false;
+}
 
 /* How long OnPulse waits for scripts to leave the tick before taking the lock back. */
 static constexpr auto kLendTimeout = std::chrono::milliseconds(250);
@@ -180,6 +221,7 @@ static std::string FormatException(PyObject* type, PyObject* value, PyObject* tb
 }
 
 void LogPythonError(const char* where) {
+    TrustedScope trusted;
     PyObject *type = nullptr, *value = nullptr, *tb = nullptr;
     PyErr_Fetch(&type, &value, &tb);
     PyErr_NormalizeException(&type, &value, &tb);
@@ -323,7 +365,12 @@ void RunScriptThread(Script* s) {
     ClearHandlers(s);
     ImguiScriptEnd(s);
     tl_script = nullptr;
-    PyGILState_Release(gil);
+    {
+        /* Anything the interpreter runs from here on (pending calls, GC finalisers) is
+         * plugin teardown, not script code. */
+        TrustedScope trusted;
+        PyGILState_Release(gil);
+    }
 }
 
 } // namespace pyhost

@@ -58,6 +58,9 @@ struct Script {
     std::thread thread;
     std::atomic<bool> stop{false};
     std::atomic<bool> finished{false};
+    /* Python threads started by this script (threading.Thread etc.) that still hold an owner
+     * token. The Script is kept alive until they have all exited. */
+    std::atomic<int> child_threads{0};
     std::deque<Event> events; /* this script's inbox, guarded by g_rt->mu */
 };
 
@@ -102,6 +105,16 @@ void LeaveTick();
 extern thread_local bool tl_in_tick;
 extern thread_local uint64_t tl_grant;
 extern thread_local Script* tl_script;
+/* tl_script was set by mq._thread_bind on a thread created from Python; cleared on exit. */
+extern thread_local bool tl_thread_owned;
+/* True while the plugin itself is calling into Python (bootstrap, finalisation, error
+ * logging, draw-callback plumbing). Only consulted while tl_script is null. */
+extern thread_local bool tl_trusted;
+struct TrustedScope {
+    bool prev;
+    TrustedScope() : prev(tl_trusted) { tl_trusted = true; }
+    ~TrustedScope() { tl_trusted = prev; }
+};
 extern std::atomic<uint64_t> g_lend_epoch;
 
 /* True while this thread holds a tick the client is actually lending. A script that
@@ -112,6 +125,11 @@ inline bool InTick() {
 }
 
 bool StopRequested();
+/* PythonThread.cpp: thread-owner tokens carrying a script's sandbox context into the threads
+ * it spawns (through threading.Thread/_thread, wrapped by the sandbox bootstrap). */
+PyObject* ThreadOwnerToken(); /* new ref: capsule for tl_script, or Py_None */
+bool BindThreadOwner(PyObject* token);
+void UnbindThreadOwner();
 void PushEvent(int kind, const char* text);
 std::deque<Event> TakeEvents(Script* script);
 void LogPythonError(const char* where);

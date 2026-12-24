@@ -558,6 +558,18 @@ static PyObject* mq_log(PyObject*, PyObject* args) {
     Py_RETURN_NONE;
 }
 
+static PyObject* mq_thread_owner_token(PyObject*, PyObject*) { return ThreadOwnerToken(); }
+
+static PyObject* mq_thread_bind(PyObject*, PyObject* arg) {
+    if (!BindThreadOwner(arg)) return nullptr;
+    Py_RETURN_NONE;
+}
+
+static PyObject* mq_thread_unbind(PyObject*, PyObject*) {
+    UnbindThreadOwner();
+    Py_RETURN_NONE;
+}
+
 static PyMethodDef mq_methods[] = {
     {"echo", (PyCFunction)(void (*)(void))mq_echo, METH_VARARGS | METH_KEYWORDS,
      "echo(text, color=0)\n-- write a line to the client's chat"},
@@ -595,6 +607,12 @@ static PyMethodDef mq_methods[] = {
     {"exit", (PyCFunction)mq_exit, METH_VARARGS, "exit(code=None) -> raises SystemExit"},
     {"stopping", (PyCFunction)mq_stopping, METH_NOARGS, "stopping() -> bool"},
     {"log", (PyCFunction)mq_log, METH_VARARGS, "log(text)\n-- write a line to the client's log"},
+    {"_thread_owner_token", (PyCFunction)mq_thread_owner_token, METH_NOARGS,
+     "internal: sandbox owner token for this thread's script (used by the threading wrapper)"},
+    {"_thread_bind", (PyCFunction)mq_thread_bind, METH_O,
+     "internal: bind this thread to a script's sandbox context"},
+    {"_thread_unbind", (PyCFunction)mq_thread_unbind, METH_NOARGS,
+     "internal: clear a child thread's sandbox context"},
     {nullptr, nullptr, 0, nullptr},
 };
 

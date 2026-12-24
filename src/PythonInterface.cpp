@@ -20,6 +20,7 @@
 #if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <delayimp.h>
 #else
 #include <dlfcn.h>
 #include <unistd.h>
@@ -110,7 +111,25 @@ bool Interface::Start() {
                 if (HasFile(candidate + "/" + zipname) || HasFile(candidate + "/Lib/os.py")) home = candidate;
             }
         }
-        if (!home.empty()) PyConfig_SetBytesString(&config, &config.home, home.c_str());
+        if (!home.empty()) {
+            PyConfig_SetBytesString(&config, &config.home, home.c_str());
+            /* Explicit search path: the add-on's runtime is a zipped stdlib plus DLLs/ beside python3xx.dll, and
+             * DLLs/ is not necessarily adjacent to the executable the way a normal Windows install is. */
+            config.module_search_paths_set = 1;
+            const char* subdirs[] = {zipname, "Lib", "DLLs"};
+            for (const char* sub : subdirs) {
+                std::string entry = home + "/" + sub;
+                wchar_t* wide = Py_DecodeLocale(entry.c_str(), nullptr);
+                if (!wide) continue;
+                if (PyStatus_Exception(PyWideStringList_Append(&config.module_search_paths, wide))) {
+                    PyMem_RawFree(wide);
+                    PyConfig_Clear(&config);
+                    std::fprintf(stderr, "HSPython: cannot configure sys.path for %s\n", home.c_str());
+                    return false;
+                }
+                PyMem_RawFree(wide);
+            }
+        }
         wchar_t* argv0[2] = {(wchar_t*)L"hailstone", nullptr};
         PyStatus st = PyConfig_SetArgv(&config, 1, argv0);
         if (!PyStatus_Exception(st)) st = Py_InitializeFromConfig(&config);
@@ -133,7 +152,10 @@ void Interface::Stop() {
         PyEval_RestoreThread(g_main);
         g_main = nullptr;
     }
-    if (Py_IsInitialized()) Py_FinalizeEx();
+    if (Py_IsInitialized()) {
+        TrustedScope trusted; /* interpreter teardown is plugin code, not script code */
+        Py_FinalizeEx();
+    }
 }
 
 bool Interface::IsUp() { return g_up; }
@@ -141,3 +163,59 @@ bool Interface::IsUp() { return g_up; }
 const char* Interface::Version() { return Py_GetVersion(); }
 
 } // namespace pyhost
+
+#if defined(_WIN32)
+/* The add-on carries its Python runtime inside its own folder (python/ beside the plugin), and the client's loader
+ * does not add that folder to the DLL search path. The Python DLL is delay-loaded so the plugin can start without it
+ * beside hailstone.exe; on the first Python call, serve it from python/ beside the plugin. Returning nullptr leaves
+ * the default loader search alone, which keeps a copy beside hailstone.exe working for local installs. */
+static FARPROC WINAPI HspythonDelayLoad(unsigned notify, PDelayLoadInfo info) {
+    if (notify != dliNotePreLoadLibrary || !info || !info->szDll) return nullptr;
+    HMODULE self = nullptr;
+    if (!GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                            reinterpret_cast<LPCSTR>(&HspythonDelayLoad), &self))
+        return nullptr;
+    char buf[2048];
+    DWORD n = GetModuleFileNameA(self, buf, (DWORD)sizeof(buf));
+    if (n == 0 || n >= sizeof(buf)) return nullptr;
+    std::string path(buf);
+    size_t slash = path.find_last_of("\\/");
+    if (slash == std::string::npos) return nullptr;
+    path.resize(slash + 1);
+    path += "python/";
+    path += info->szDll;
+    if (GetFileAttributesA(path.c_str()) == INVALID_FILE_ATTRIBUTES) return nullptr;
+    HMODULE dll = LoadLibraryExA(path.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+    return reinterpret_cast<FARPROC>(dll);
+}
+extern "C" const PfnDliHook __pfnDliNotifyHook2 = HspythonDelayLoad;
+
+/* Data-symbol accessors (see PyDataShim.h). Touching a delay-loaded function first makes the delay-load hook
+ * resolve pythonXY.dll from python/ beside the plugin; the symbols are then read straight out of that module. */
+static HMODULE HspythonPythonModule() {
+    static HMODULE mod = []() -> HMODULE {
+        (void)Py_IsInitialized(); /* delay-load trigger */
+        return GetModuleHandleA(HSPYTHON_PY_DLL);
+    }();
+    return mod;
+}
+static PyObject* HspythonPyDataStruct(const char* name) {
+    HMODULE mod = HspythonPythonModule();
+    return mod ? reinterpret_cast<PyObject*>(GetProcAddress(mod, name)) : nullptr;
+}
+static PyObject* HspythonPyDataPointer(const char* name) {
+    HMODULE mod = HspythonPythonModule();
+    if (!mod) return nullptr;
+    PyObject** p = reinterpret_cast<PyObject**>(GetProcAddress(mod, name));
+    return p ? *p : nullptr;
+}
+extern "C" PyObject* HspythonPyNone(void) { static PyObject* p = HspythonPyDataStruct("_Py_NoneStruct"); return p; }
+extern "C" PyObject* HspythonPyTrue(void) { static PyObject* p = HspythonPyDataStruct("_Py_TrueStruct"); return p; }
+extern "C" PyObject* HspythonPyFalse(void) { static PyObject* p = HspythonPyDataStruct("_Py_FalseStruct"); return p; }
+extern "C" PyObject* HspythonPyExcKeyError(void) { static PyObject* p = HspythonPyDataPointer("PyExc_KeyError"); return p; }
+extern "C" PyObject* HspythonPyExcPermissionError(void) { static PyObject* p = HspythonPyDataPointer("PyExc_PermissionError"); return p; }
+extern "C" PyObject* HspythonPyExcRuntimeError(void) { static PyObject* p = HspythonPyDataPointer("PyExc_RuntimeError"); return p; }
+extern "C" PyObject* HspythonPyExcSystemExit(void) { static PyObject* p = HspythonPyDataPointer("PyExc_SystemExit"); return p; }
+extern "C" PyObject* HspythonPyExcTypeError(void) { static PyObject* p = HspythonPyDataPointer("PyExc_TypeError"); return p; }
+extern "C" PyObject* HspythonPyExcValueError(void) { static PyObject* p = HspythonPyDataPointer("PyExc_ValueError"); return p; }
+#endif

@@ -13,9 +13,9 @@ other out-of-tree plugins such as `hailstone-nms` and `hailstone-gems`. Full usa
 - A configured and built [hailstone-client](https://github.com/projecthailstone/hailstone-client) checkout beside this
   repository (or pass `-DHAILSTONE_CLIENT_DIR=...`). Its `sdk/` headers and `build/_deps/imgui-src` Dear ImGui sources
   are used.
-- Python 3.10+ with development headers (`Development.Embed`). The build was developed with Python 3.13 on Windows.
-- On Windows the matching `python3xx.dll` must be beside `hailstone.exe` (the plugin's folder also works). The
-  release package carries the plugin only, so a player without Python 3.13 installed needs that runtime placed there.
+- Python 3.10+ with development headers (`Development.Embed`) to build. The build was developed with Python 3.13 on
+  Windows. The Windows release package bundles that Python runtime in `python/` beside the plugin, and the plugin
+  delay-loads `python3xy.dll` from there, so players need no separate Python install.
 
 ## Build
 

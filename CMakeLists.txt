@@ -50,6 +50,18 @@ add_library(hspython MODULE
 target_include_directories(hspython PRIVATE "${HAILSTONE_SDK_DIR}" src)
 target_compile_features(hspython PRIVATE cxx_std_20)
 target_link_libraries(hspython PRIVATE Python3::Python hspython_imgui)
+if(WIN32)
+  # Delay-load the Python runtime DLL: the add-on carries its own copy in python/ beside the plugin, which the normal
+  # loader search would not look in. PythonInterface.cpp supplies the delay-load hook that finds it (and still lets a
+  # copy beside hailstone.exe work for local installs).
+  set(HSPYTHON_PY_DLL "python${Python3_VERSION_MAJOR}${Python3_VERSION_MINOR}.dll")
+  target_compile_definitions(hspython PRIVATE HSPYTHON_PY_DLL="${HSPYTHON_PY_DLL}")
+  target_link_libraries(hspython PRIVATE delayimp)
+  target_link_options(hspython PRIVATE "/DELAYLOAD:${HSPYTHON_PY_DLL}")
+  # MSVC cannot delay-load data imports; route the Python header's data symbols (singletons, exception pointers)
+  # through accessors so only functions are delay-loaded.
+  target_compile_options(hspython PRIVATE "/FI${CMAKE_CURRENT_SOURCE_DIR}/src/PyDataShim.h")
+endif()
 if(NOT WIN32)
   target_link_libraries(hspython PRIVATE ${CMAKE_DL_LIBS})
 endif()
@@ -71,8 +83,8 @@ else()
       -Wno-missing-field-initializers)
 endif()
 if(WIN32)
-  # Keep the Python runtime DLL beside the plugin in the build folder for local testing; for installs it must also be
-  # beside hailstone.exe (the client's docs/plugins.md).
+  # Keep the Python runtime DLL beside the plugin in the build folder for local testing. Release packages bundle the
+  # full runtime under plugins/hspython/python/ (tools/release.sh) and the plugin delay-loads it from there.
   add_custom_command(TARGET hspython POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_if_different $<TARGET_RUNTIME_DLLS:hspython> $<TARGET_FILE_DIR:hspython>
     COMMAND_EXPAND_LISTS)

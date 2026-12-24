@@ -93,7 +93,7 @@ static void ReapFinished() {
     {
         std::lock_guard<std::mutex> lk(g_rt->mu);
         for (auto it = g_rt->scripts.begin(); it != g_rt->scripts.end();) {
-            if ((*it)->finished.load()) {
+            if ((*it)->finished.load() && (*it)->child_threads.load() == 0) {
                 done.push_back(*it);
                 it = g_rt->scripts.erase(it);
             } else {
@@ -119,6 +119,7 @@ static void EnsureSandbox() {
     size_t slash = dir.find_last_of("/\\");
     if (slash != std::string::npos) modules = dir.substr(0, slash + 1) + "python_modules";
     PyGILState_STATE gil = PyGILState_Ensure();
+    TrustedScope trusted;
     if (SandboxInstall(dir, modules)) installed = true;
     PyGILState_Release(gil);
 }
@@ -245,12 +246,12 @@ HAILSTONE_EXPORT void ShutdownPlugin(void) {
         }
         bool all_joined = true;
         for (Script* s : list) {
-            if (s->finished.load() && s->thread.joinable()) {
+            if (s->finished.load() && s->child_threads.load() == 0 && s->thread.joinable()) {
                 s->thread.join();
                 delete s;
             } else {
-                /* Still running: leave the Script (and the runtime) alive rather than
-                 * pull the rug out from under a thread inside host code. */
+                /* Still running (or Python threads it started are still alive): leave the Script
+                 * and interpreter reachable rather than pull the rug out from under them. */
                 all_joined = false;
                 if (s->thread.joinable()) s->thread.detach();
             }

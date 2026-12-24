@@ -18,6 +18,8 @@ namespace pyhost {
 
 namespace fs = std::filesystem;
 
+thread_local bool tl_trusted = false;
+
 static std::string g_scripts_dir;
 static std::string g_modules_dir;
 // Python runtime read roots captured from sys.path at SandboxInstall: the stdlib,
@@ -346,7 +348,17 @@ static bool IsBlockedEvent(const char* event) {
 }
 
 static int AuditHook(const char* event, PyObject* args, void*) {
-    if (!event || !tl_script) return 0;
+    if (!event) return 0;
+    /* Fail closed: only the plugin's own interpreter plumbing runs unowned. Any other thread
+     * (a C thread, or one started before a script context was attached) is refused outright,
+     * so no Python code can slip past the checks below by finding a thread with no tl_script. */
+    if (!tl_script) {
+        if (tl_trusted) return 0;
+        std::string msg = std::string("HSPython sandbox: ") + event +
+                          " is not allowed: this thread has no script context";
+        PyErr_SetString(PyExc_PermissionError, msg.c_str());
+        return -1;
+    }
     if (IsBlockedEvent(event)) {
         std::string msg = std::string("HSPython sandbox: ") + event + " is not allowed for scripts";
         PyErr_SetString(PyExc_PermissionError, msg.c_str());
@@ -388,7 +400,34 @@ static const char* const kSandboxBootstrap =
     "def _mq_open(file, mode='r', *args, **kwargs):\n"
     "    return _mq_orig_open(_mq_resolve(file), mode, *args, **kwargs)\n"
     "builtins.open = _mq_open\n"
-    "io.open = _mq_open\n";
+    "io.open = _mq_open\n"
+    // Every Python thread a script starts inherits its sandbox context. threading.Thread,
+    // threading.Timer and raw _thread calls all go through one of these starters; the wrapper
+    // binds the parent script's owner token (clearing it on exit) and keeps the Script alive
+    // until the child has finished.
+    "import mq as _mq, threading as _mq_threading, _thread as _mq_thread\n"
+    "def _mq_wrap_thread(starter):\n"
+    "    def _mq_thread_entry(fn, *args, **kwargs):\n"
+    "        _token = _mq._thread_owner_token()\n"
+    "        def _mq_run(*ra, **rk):\n"
+    "            _mq._thread_bind(_token)\n"
+    "            try:\n"
+    "                return fn(*ra, **rk)\n"
+    "            finally:\n"
+    "                _mq._thread_unbind()\n"
+    "        return starter(_mq_run, *args, **kwargs)\n"
+    "    try:\n"
+    "        _mq_thread_entry.__name__ = starter.__name__\n"
+    "    except Exception:\n"
+    "        pass\n"
+    "    return _mq_thread_entry\n"
+    "_mq_threading._start_new_thread = _mq_wrap_thread(_mq_threading._start_new_thread)\n"
+    "if hasattr(_mq_threading, '_start_joinable_thread'):\n"
+    "    _mq_threading._start_joinable_thread = _mq_wrap_thread(_mq_threading._start_joinable_thread)\n"
+    "for _mq_n in ('start_new_thread', 'start_new', 'start_joinable_thread'):\n"
+    "    if hasattr(_mq_thread, _mq_n):\n"
+    "        setattr(_mq_thread, _mq_n, _mq_wrap_thread(getattr(_mq_thread, _mq_n)))\n"
+    "del _mq_n, _mq_wrap_thread\n";
 
 static void CollectRuntimeRoots() {
     g_runtime_roots.clear();

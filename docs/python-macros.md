@@ -8,9 +8,10 @@ mirror MQ2Python's `/mqpython`.
 HSPython is an add-on plugin built from its own repository against the client's `sdk/` and Dear ImGui
 1.93.0 sources. The add-on manager installs it into `plugins/hspython/` (`hspython.dll`, `.so` or
 `.dylib`). The build needs Python 3.10 or newer with development headers (`Development.Embed`). On
-Windows the matching `python3xx.dll` must be beside `hailstone.exe` (or beside the plugin in
-`plugins/hspython/`); a `python/` standard-library folder beside either is used when present. The add-on package
-carries the plugin only. See the repository `README.md` for the standalone CMake command.
+Windows the release package carries the Python 3.13 x64 runtime in `python/` beside the plugin and the
+plugin delay-loads `python3xx.dll` from there, so nothing is needed beside `hailstone.exe`; a `python/`
+folder beside `hailstone.exe` is still used when the package does not carry one. See the repository `README.md`
+for the standalone CMake command.
 
 ## Running a macro
 

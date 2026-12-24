@@ -678,6 +678,7 @@ void ImguiShutdown() {
         return;
     }
     PyGILState_STATE gil = PyGILState_Ensure();
+    TrustedScope trusted;
     std::vector<PyObject*> dropped;
     {
         std::lock_guard<std::mutex> lk(g_win_mu);
@@ -689,6 +690,7 @@ void ImguiShutdown() {
 }
 
 void LogDrawError(const char* name) {
+    TrustedScope trusted;
     PyObject *type = nullptr, *value = nullptr, *tb = nullptr;
     PyErr_Fetch(&type, &value, &tb);
     PyErr_NormalizeException(&type, &value, &tb);
@@ -779,6 +781,9 @@ extern "C" HAILSTONE_EXPORT void OnUpdateImGui(void) {
     if (!ctx) return;
 
     PyGILState_STATE gil = PyGILState_Ensure();
+    /* Client-thread interpreter work: each draw callback is attributed to its script below;
+     * the plumbing between callbacks (error logging etc.) counts as trusted plugin code. */
+    TrustedScope trusted;
     struct Entry {
         std::string name;
         PyObject* fn;
@@ -795,7 +800,13 @@ extern "C" HAILSTONE_EXPORT void OnUpdateImGui(void) {
     ImGui::SetCurrentContext(static_cast<ImGuiContext*>(ctx));
     tl_in_draw = true;
     for (const Entry& e : entries) {
+        Script* prev_script = tl_script;
+        bool prev_owned = tl_thread_owned;
+        tl_script = e.owner;
+        tl_thread_owned = false;
         PyObject* r = PyObject_CallNoArgs(e.fn);
+        tl_script = prev_script;
+        tl_thread_owned = prev_owned;
         if (!r) {
             LogDrawError(e.name.c_str());
             /* Drop the failing callback so the error is not logged every refresh. */
