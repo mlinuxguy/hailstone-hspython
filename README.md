@@ -13,9 +13,11 @@ other out-of-tree plugins such as `hailstone-nms` and `hailstone-gems`. Full usa
 - A configured and built [hailstone-client](https://github.com/projecthailstone/hailstone-client) checkout beside this
   repository (or pass `-DHAILSTONE_CLIENT_DIR=...`). Its `sdk/` headers and `build/_deps/imgui-src` Dear ImGui sources
   are used.
-- Python 3.10+ with development headers (`Development.Embed`) to build. The build was developed with Python 3.13 on
-  Windows. The Windows release package bundles that Python runtime in `python/` beside the plugin, and the plugin
-  delay-loads `python3xy.dll` from there, so players need no separate Python install.
+- Python 3.10+ with development headers (`Development.Embed`) to build. The build is tested with Python 3.13 on
+  Windows and Python 3.14 on Linux ARM64 (aarch64). On Linux the plugin links the system `libpython3.x` shared
+  library, so the matching runtime package must be installed. The Windows release package bundles its Python runtime
+  in `python/` beside the plugin, and the plugin delay-loads `python3xy.dll` from there, so players need no separate
+  Python install.
 
 ## Build
 
@@ -28,7 +30,9 @@ cmake --install build --prefix ../hailstone-client/build/hailstone --component h
 ```
 
 The output is `build/hspython/hspython.dll` (`.so`/`.dylib` on Linux/macOS). Install places it in
-`plugins/hspython/` with the SDK and ImGui licence notices. `tools/release.sh <version>` builds the current platform,
+`plugins/hspython/` with the SDK and ImGui licence notices. On Linux, install the plugin as
+`plugins/hspython/hspython.so` beside the client, and put Python scripts under `scripts/python/` beside it
+(`scripts/python/ClickyList.py`, etc.). `tools/release.sh <version>` builds the current platform,
 packs the add-on with the client's `tools/make_addon.py`, and signs `hailstone-addon.txt` with
 `~/hailstone-keys/author.key`.
 
@@ -48,6 +52,8 @@ and the `ui` capability for Python ImGui windows.
 ## Status
 
 - Ported from MacroQuest's MQ2Python, rewritten against Hailstone's plugin ABI 4.
+- Built and tested on Linux ARM64 (aarch64) against the native ARM64 Hailstone client with hardware Vulkan:
+  the plugin loaded and the `ClickyList.py` ImGui script ran successfully.
 - Uses the client's `HAILSTONE_UI_ICON_ITEM` `ui_icon` kind for item icons, which is a small companion client change.
 - Plugin packaging and releases are generated with the client's `tools/make_addon.py` and signed for the add-on index
   once a release key is configured.
