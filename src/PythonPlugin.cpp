@@ -112,16 +112,21 @@ static void ReapFinished() {
  * scripts/python and scripts/python_modules read-only plus their own
  * scripts/config/<name>/ folder; an in-process CPython audit hook allows only listed
  * modules/events/paths. It is a guardrail, not a security boundary. */
-static void EnsureSandbox() {
-    static bool installed = false;
-    if (installed) return;
+enum class SandboxState { None, Installed, Failed };
+static SandboxState g_sandbox = SandboxState::None; /* of the running interpreter: None again once that stops */
+
+/* False when the restrictions could not be installed. No script may run then; a second try cannot succeed, since the
+ * first has already changed the modules it starts from. */
+static bool EnsureSandbox() {
+    if (g_sandbox != SandboxState::None) return g_sandbox == SandboxState::Installed;
     std::string dir = ScriptsDir();
     std::string modules;
     size_t slash = dir.find_last_of("/\\");
     if (slash != std::string::npos) modules = dir.substr(0, slash + 1) + "python_modules";
     PyGILState_STATE gil = PyGILState_Ensure();
-    if (SandboxInstall(dir, modules)) installed = true;
+    g_sandbox = SandboxInstall(dir, modules) ? SandboxState::Installed : SandboxState::Failed;
     PyGILState_Release(gil);
+    return g_sandbox == SandboxState::Installed;
 }
 
 static bool StartScript(const std::string& arg, const std::string& args) {
@@ -132,11 +137,24 @@ static bool StartScript(const std::string& arg, const std::string& args) {
         WriteChatf("HSPython: no such script: %s (looked in %s)", arg.c_str(), ScriptsDir().c_str());
         return false;
     }
+    const std::string folder = ScriptFolderName(NormalizeScriptArg(arg));
+    bool running = false;
+    {
+        std::lock_guard<std::mutex> lk(g_rt->mu);
+        for (const Script* s : g_rt->scripts) running = running || ScriptFolderName(s->name) == folder;
+    }
+    if (running) { /* written with mu released, as in /python list */
+        WriteChatf("HSPython: %s is already running (/python stop %s)", arg.c_str(), arg.c_str());
+        return false;
+    }
     if (!Interface::IsUp() && !Interface::Start()) {
         WriteChatf("HSPython: Python is not available");
         return false;
     }
-    EnsureSandbox();
+    if (!EnsureSandbox()) {
+        WriteChatf("HSPython: the script restrictions could not be installed, so no script is started");
+        return false;
+    }
     Script* s = new Script();
     s->path = path;
     s->args = args;
@@ -244,19 +262,25 @@ HAILSTONE_EXPORT void ShutdownPlugin(void) {
             for (int i = 0; i < 200 && !s->finished.load(); i++)
                 std::this_thread::sleep_for(std::chrono::milliseconds(10));
         }
-        bool all_joined = true;
+        std::vector<Script*> left;
         for (Script* s : list) {
-            if (s->finished.load() && s->child_threads.load() == 0 && s->thread.joinable()) {
-                s->thread.join();
+            if (s->finished.load() && s->child_threads.load() == 0) {
+                if (s->thread.joinable()) s->thread.join();
                 delete s;
             } else {
-                /* Still running (or Python threads it started are still alive): leave the Script
-                 * and interpreter reachable rather than pull the rug out from under them. */
-                all_joined = false;
-                if (s->thread.joinable()) s->thread.detach();
+                left.push_back(s);
             }
         }
-        if (all_joined) {
+        if (!left.empty()) {
+            /* Still running (or Python threads it started are still alive): leave the Script and the interpreter
+             * reachable. The client unloads this library next, so keep it mapped for those threads. If the plugin
+             * is loaded again, ReapFinished frees these scripts once they end. */
+            if (!Interface::Pin()) std::fprintf(stderr, "HSPython: cannot keep the plugin loaded for a running script\n");
+            for (Script* s : left)
+                if (s->thread.joinable()) s->thread.detach();
+            std::lock_guard<std::mutex> lk(g_rt->mu);
+            g_rt->scripts = std::move(left);
+        } else {
             {
                 std::lock_guard<std::mutex> lk(g_rt->mu);
                 g_rt->scripts.clear();
@@ -265,6 +289,7 @@ HAILSTONE_EXPORT void ShutdownPlugin(void) {
             /* Only finalise CPython when no script thread is left running. */
             ImguiShutdown(); /* drop the draw callbacks while the interpreter is still up */
             if (Interface::IsUp()) Interface::Stop();
+            g_sandbox = SandboxState::None; /* the next interpreter needs its own */
             delete g_rt;
             g_rt = nullptr;
         }

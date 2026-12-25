@@ -26,6 +26,14 @@ const PluginHostApi* g_host = nullptr;
 /* Host calls are only made inside a lent tick; outside one they are safe no-ops. */
 static bool HailstonePluginHost(const PluginHostApi* h) { return h && h->host && InTick(); }
 
+/* Python on the client's own thread (a draw callback) cannot wait for a tick. */
+static bool RefuseOnClientThread() {
+    if (!tl_on_client) return false;
+    PyErr_SetString(PyExc_RuntimeError,
+                    "this mq call is not allowed in a draw callback; make it in the script's own loop");
+    return true;
+}
+
 /* Host calls are only valid while this thread holds a tick (the client has lent its lock to
  * this plugin). A script's top-level statements run outside a tick until it yields with
  * mq.delay/mq.doevents, so each binding that reaches the host waits for a lend the same way
@@ -36,6 +44,10 @@ class HostCall {
 
 public:
     HostCall() {
+        if (RefuseOnClientThread()) {
+            failed_ = true;
+            return;
+        }
         if (InTick()) return;
         PyThreadState* save = PyEval_SaveThread();
         bool ok = EnterTick();
@@ -78,7 +90,7 @@ static bool GlobMatch(const char* pat, const char* str) {
 }
 
 static void DictSetStr(PyObject* d, const char* k, const char* v) {
-    PyObject* o = PyUnicode_FromString(v ? v : "");
+    PyObject* o = ClientText(v);
     if (!o) return;
     PyDict_SetItemString(d, k, o);
     Py_DECREF(o);
@@ -211,9 +223,11 @@ static PyObject* mq_parse(PyObject*, PyObject* args) {
     HostCall tick;
     if (!tick.ok()) return nullptr;
     if (!HailstonePluginHost(g_host) || !g_host->parse) Py_RETURN_NONE;
+    /* The host returns the text's length, or -1 with `out` untouched when it cannot parse now. */
     char out[8192];
-    if (!g_host->parse(g_host->host, text, out, sizeof(out))) Py_RETURN_NONE;
-    return PyUnicode_FromString(out);
+    out[0] = '\0';
+    if (g_host->parse(g_host->host, text, out, sizeof(out)) < 0) Py_RETURN_NONE;
+    return ClientText(out);
 }
 
 /* mq.inspect_item(item_id[, augments]): open the item display for an item as clicking its link does
@@ -319,6 +333,7 @@ static PyObject* mq_delay(PyObject*, PyObject* args, PyObject* kwds) {
     double ms = 10.0;
     PyObject* cond = Py_None;
     if (!PyArg_ParseTupleAndKeywords(args, kwds, "d|O", const_cast<char**>(kwlist), &ms, &cond)) return nullptr;
+    if (RefuseOnClientThread()) return nullptr;
     if (ms < 0) ms = 0;
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds((long long)ms);
     const bool has_cond = (cond != Py_None);
@@ -392,8 +407,9 @@ static PyObject* mq_delay(PyObject*, PyObject* args, PyObject* kwds) {
 
 /* mq.doevents(): start this script's tick (waiting for the client to lend it) and run the handlers registered with
  * mq.register_event for the chat lines and zone changes queued since the last call. Returns how many events were
- * dispatched. Raises SystemExit when the plugin or the script is being stopped. */
+ * dispatched. Raises SystemExit when the plugin or the script is being stopped, or a handler calls mq.exit(). */
 static PyObject* mq_doevents(PyObject*, PyObject*) {
+    if (RefuseOnClientThread()) return nullptr;
     if (!InTick()) {
         bool ok;
         Py_BEGIN_ALLOW_THREADS
@@ -456,18 +472,26 @@ static PyObject* mq_register_event(PyObject*, PyObject* args) {
         PyErr_SetString(PyExc_RuntimeError, "the plugin runtime is not up");
         return nullptr;
     }
+    if (!CanRegisterCallbacks()) return nullptr;
     Py_INCREF(fn);
-    std::lock_guard<std::mutex> lk(g_rt->mu);
-    for (auto& h : g_rt->handlers) {
-        if (h.name == name && h.owner == tl_script) {
-            Py_DECREF(h.fn);
-            h.kind = k;
-            h.pattern = pattern;
-            h.fn = fn;
-            Py_RETURN_NONE;
+    /* The old callback is dropped after the lock is released: its finaliser may call back into mq. */
+    PyObject* old = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(g_rt->mu);
+        bool replaced = false;
+        for (auto& h : g_rt->handlers) {
+            if (h.name == name && h.owner == tl_script) {
+                old = h.fn;
+                h.kind = k;
+                h.pattern = pattern;
+                h.fn = fn;
+                replaced = true;
+                break;
+            }
         }
+        if (!replaced) g_rt->handlers.push_back(EventHandler{name, k, pattern, fn, tl_script});
     }
-    g_rt->handlers.push_back(EventHandler{name, k, pattern, fn, tl_script});
+    Py_XDECREF(old);
     Py_RETURN_NONE;
 }
 
@@ -476,15 +500,20 @@ static PyObject* mq_unregister_event(PyObject*, PyObject* args) {
     const char* name = nullptr;
     if (!PyArg_ParseTuple(args, "s", &name)) return nullptr;
     if (!g_rt) Py_RETURN_FALSE;
-    std::lock_guard<std::mutex> lk(g_rt->mu);
-    for (auto it = g_rt->handlers.begin(); it != g_rt->handlers.end(); ++it) {
-        if (it->name == name && it->owner == tl_script) {
-            Py_DECREF(it->fn);
-            g_rt->handlers.erase(it);
-            Py_RETURN_TRUE;
+    PyObject* old = nullptr; /* dropped after the lock is released, as in register_event */
+    {
+        std::lock_guard<std::mutex> lk(g_rt->mu);
+        for (auto it = g_rt->handlers.begin(); it != g_rt->handlers.end(); ++it) {
+            if (it->name == name && it->owner == tl_script) {
+                old = it->fn;
+                g_rt->handlers.erase(it);
+                break;
+            }
         }
     }
-    Py_RETURN_FALSE;
+    if (!old) Py_RETURN_FALSE;
+    Py_DECREF(old);
+    Py_RETURN_TRUE;
 }
 
 /* mq.events(): the names of the registered event handlers. */
@@ -669,12 +698,21 @@ int DispatchEventsFor(Script* script) {
     }
 
     int dispatched = 0;
+    bool exiting = false;
     for (const auto& e : evs) {
+        if (exiting) break;
         for (const auto& s : snaps) {
             if (s.kind != e.kind) continue;
             if (!(s.pattern.empty() || s.pattern == "*" || GlobMatch(s.pattern.c_str(), e.text.c_str()))) continue;
-            PyObject* r = PyObject_CallFunction(s.fn, "s", e.text.c_str());
+            PyObject* text = ClientText(e.text.c_str());
+            PyObject* r = text ? PyObject_CallFunctionObjArgs(s.fn, text, nullptr) : nullptr;
+            Py_XDECREF(text);
             if (!r) {
+                /* mq.exit(), or /python stop seen by an mq call in the handler: end the script. */
+                if (PyErr_ExceptionMatches(PyExc_SystemExit)) {
+                    exiting = true;
+                    break;
+                }
                 LogPythonError("event handler");
                 continue;
             }
@@ -682,8 +720,12 @@ int DispatchEventsFor(Script* script) {
             ++dispatched;
         }
     }
+    PyObject *type = nullptr, *value = nullptr, *tb = nullptr;
+    if (exiting) PyErr_Fetch(&type, &value, &tb); /* dropping a callback may run a finaliser */
     for (auto& s : snaps) Py_DECREF(s.fn);
-    return dispatched;
+    if (!exiting) return dispatched;
+    PyErr_Restore(type, value, tb);
+    return -1;
 }
 
 } // namespace pyhost

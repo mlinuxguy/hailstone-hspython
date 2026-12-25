@@ -35,6 +35,7 @@ thread_local bool tl_in_tick = false;
 thread_local uint64_t tl_grant = 0;
 thread_local Script* tl_script = nullptr;
 thread_local bool tl_thread_owned = false;
+thread_local bool tl_on_client = false;
 
 static const char* const kOwnerCapsule = "hspython.ScriptOwner";
 
@@ -153,7 +154,7 @@ bool WaitForLendIdle() {
 /* ---- script side ---- */
 
 bool EnterTick() {
-    if (!g_rt) return false;
+    if (!g_rt || tl_on_client) return false;
     if (tl_script && tl_script->stop.load(std::memory_order_acquire)) return false;
     std::unique_lock<std::mutex> lk(g_rt->mu);
     if (g_stopping.load(std::memory_order_acquire)) return false;
@@ -185,11 +186,22 @@ void LeaveTick() {
     g_rt->cv_client.notify_all();
 }
 
+bool CanRegisterCallbacks() {
+    if (tl_script && !tl_script->main_done.load(std::memory_order_acquire)) return true;
+    PyErr_SetString(PyExc_RuntimeError, "callbacks can only be registered while the script itself is running");
+    return false;
+}
+
+PyObject* ClientText(const char* text) {
+    if (!text) text = "";
+    return PyUnicode_DecodeUTF8(text, static_cast<Py_ssize_t>(std::strlen(text)), "replace");
+}
+
 /* ---- diagnostics ---- */
 
 /* Format an exception with file/line context when the stdlib traceback module is usable;
  * fall back to the bare exception text when it is not. */
-static std::string FormatException(PyObject* type, PyObject* value, PyObject* tb) {
+std::string FormatException(PyObject* type, PyObject* value, PyObject* tb) {
     std::string out;
     PyObject* mod = PyImport_ImportModule("traceback");
     if (mod) {
@@ -364,6 +376,7 @@ void RunScriptThread(Script* s) {
     }
 
     if (InTick()) LeaveTick();
+    s->main_done.store(true, std::memory_order_release);
     ClearHandlers(s);
     ImguiScriptEnd(s);
     tl_script = nullptr;

@@ -21,6 +21,7 @@
 
 HAILSTONE_PLUGIN_IMGUI
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <mutex>
@@ -52,6 +53,27 @@ bool InDraw() {
     }
     return true;
 }
+
+/* ImGui checks its arguments with IM_ASSERT, which a release build compiles out, so what a script could get wrong and
+ * ImGui would then read or write out of bounds is checked here. */
+bool InTable() {
+    if (!InDraw()) return false;
+    if (ImGui::TableGetColumnCount() > 0) return true;
+    PyErr_SetString(PyExc_RuntimeError, "this call belongs between imgui.begin_table() (when it returned True) and imgui.end_table()");
+    return false;
+}
+
+bool InRange(const char* what, int value, int low, int high) {
+    if (value >= low && value <= high) return true;
+    PyErr_Format(PyExc_ValueError, "%s must be %d to %d, not %d", what, low, high, value);
+    return false;
+}
+
+constexpr int kMaxColumns = 511; /* ImGui's IMGUI_TABLE_MAX_COLUMNS is 512, exclusive */
+
+/* The textures item_icon/spell_icon gave the running callback, the only ones draw_image takes: another number is not
+ * a texture, and one kept from an earlier frame may have been freed. Used on the client's thread only. */
+std::vector<unsigned long long> g_draw_textures;
 
 PyObject* Bool(bool b) { return PyBool_FromLong(b ? 1 : 0); }
 
@@ -218,7 +240,7 @@ PyObject* PyPushStyleColor(PyObject*, PyObject* args) {
     int col = 0;
     float r = 1, g = 1, b = 1, a = 1;
     if (!PyArg_ParseTuple(args, "iffff", &col, &r, &g, &b, &a)) return nullptr;
-    if (!InDraw()) return nullptr;
+    if (!InDraw() || !InRange("push_style_color: col", col, 0, ImGuiCol_COUNT - 1)) return nullptr;
     ImGui::PushStyleColor(static_cast<ImGuiCol>(col), ImVec4(r, g, b, a));
     Py_RETURN_NONE;
 }
@@ -319,10 +341,10 @@ PyObject* PyGetStyleVar(PyObject*, PyObject* args) {
 PyObject* PyColumns(PyObject*, PyObject* args) {
     int n = 1;
     const char* id = nullptr;
-    bool border = false;
+    int border = 0; /* "p" writes an int */
     if (!PyArg_ParseTuple(args, "i|sp", &n, &id, &border)) return nullptr;
-    if (!InDraw()) return nullptr;
-    ImGui::Columns(n, id, border);
+    if (!InDraw() || !InRange("columns: n", n, 1, kMaxColumns)) return nullptr;
+    ImGui::Columns(n, id, border != 0);
     Py_RETURN_NONE;
 }
 
@@ -388,7 +410,7 @@ PyObject* PyBeginTable(PyObject*, PyObject* args) {
     const char* name = nullptr;
     int cols = 0, flags = 0;
     if (!PyArg_ParseTuple(args, "si|i", &name, &cols, &flags)) return nullptr;
-    if (!InDraw()) return nullptr;
+    if (!InDraw() || !InRange("begin_table: columns", cols, 1, kMaxColumns)) return nullptr;
     return Bool(ImGui::BeginTable(name, cols, static_cast<ImGuiTableFlags>(flags)));
 }
 
@@ -404,7 +426,7 @@ PyObject* PyTableSetupColumn(PyObject*, PyObject* args) {
     int flags = 0;
     float width = 0.0f;
     if (!PyArg_ParseTuple(args, "s|if", &label, &flags, &width)) return nullptr;
-    if (!InDraw()) return nullptr;
+    if (!InTable()) return nullptr;
     ImGui::TableSetupColumn(label, static_cast<ImGuiTableColumnFlags>(flags), width);
     Py_RETURN_NONE;
 }
@@ -412,19 +434,21 @@ PyObject* PyTableSetupColumn(PyObject*, PyObject* args) {
 PyObject* PyTableSetupScrollFreeze(PyObject*, PyObject* args) {
     int cols = 0, rows = 0;
     if (!PyArg_ParseTuple(args, "ii", &cols, &rows)) return nullptr;
-    if (!InDraw()) return nullptr;
+    if (!InTable() || !InRange("table_setup_scroll_freeze: cols", cols, 0, kMaxColumns) ||
+        !InRange("table_setup_scroll_freeze: rows", rows, 0, 127))
+        return nullptr;
     ImGui::TableSetupScrollFreeze(cols, rows);
     Py_RETURN_NONE;
 }
 
 PyObject* PyTableHeadersRow(PyObject*, PyObject*) {
-    if (!InDraw()) return nullptr;
+    if (!InTable()) return nullptr;
     ImGui::TableHeadersRow();
     Py_RETURN_NONE;
 }
 
 PyObject* PyTableNextRow(PyObject*, PyObject*) {
-    if (!InDraw()) return nullptr;
+    if (!InTable()) return nullptr;
     ImGui::TableNextRow();
     Py_RETURN_NONE;
 }
@@ -487,6 +511,11 @@ PyObject* PyDrawImage(PyObject*, PyObject* args) {
     if (!PyArg_ParseTuple(args, "Kffff|ffffffff", &tex, &x0, &y0, &x1, &y1, &u0, &v0, &u1, &v1, &r, &g, &b, &a))
         return nullptr;
     if (!InDraw()) return nullptr;
+    if (std::find(g_draw_textures.begin(), g_draw_textures.end(), tex) == g_draw_textures.end()) {
+        PyErr_SetString(PyExc_ValueError,
+                        "draw_image: tex must come from item_icon() or spell_icon() in this same draw callback");
+        return nullptr;
+    }
     ImGui::GetWindowDrawList()->AddImage(ImTextureRef(static_cast<ImTextureID>(tex)), ImVec2(x0, y0), ImVec2(x1, y1),
                                          ImVec2(u0, v0), ImVec2(u1, v1),
                                          ImGui::GetColorU32(ImVec4(r, g, b, a)));
@@ -501,6 +530,9 @@ PyObject* IconImage(int32_t kind, PyObject* args) {
     HailstoneUiImage img{};
     img.size = sizeof(HailstoneUiImage);
     if (!host->ui_icon(host->host, kind, icon, &img)) Py_RETURN_NONE;
+    const auto tex = static_cast<unsigned long long>(img.texture);
+    if (std::find(g_draw_textures.begin(), g_draw_textures.end(), tex) == g_draw_textures.end())
+        g_draw_textures.push_back(tex);
     return Py_BuildValue("(Kffff)", static_cast<unsigned long long>(img.texture), img.u0, img.v0, img.u1, img.v1);
 }
 
@@ -594,6 +626,7 @@ PyObject* PyImguiInit(PyObject*, PyObject* args) {
         PyErr_SetString(PyExc_TypeError, "mq.imgui.init: callback is not callable");
         return nullptr;
     }
+    if (!CanRegisterCallbacks()) return nullptr;
     std::lock_guard<std::mutex> lk(g_win_mu);
     for (const auto& w : g_windows) {
         if (w.name == name) {
@@ -700,20 +733,14 @@ void LogDrawError(const char* name) {
     std::snprintf(header, sizeof(header), "HSPython: error in imgui window '%s' (callback removed):", name);
     std::fprintf(stderr, "%s\n", header);
     if (host && host->host && host->log) host->log(host->host, 3, header);
-    if (value) {
-        PyObject* str = PyObject_Str(value);
-        if (str) {
-            const char* text = PyUnicode_AsUTF8(str);
-            if (text) {
-                std::fprintf(stderr, "  %s\n", text);
-                if (host && host->host && host->log) {
-                    std::string line = std::string("HSPython:   ") + text;
-                    host->log(host->host, 3, line.c_str());
-                }
-            }
-            Py_DECREF(str);
-        }
-        PyErr_Clear();
+    const std::string text = FormatException(type, value, tb);
+    std::fprintf(stderr, "%s\n", text.c_str());
+    size_t start = 0;
+    for (int lines = 0; host && host->host && host->log && start < text.size() && lines < 80; ++lines) {
+        const size_t end = std::min(text.find('\n', start), text.size());
+        const std::string line = "HSPython:   " + text.substr(start, end - start);
+        host->log(host->host, 3, line.c_str());
+        start = end + 1;
     }
     Py_XDECREF(type);
     Py_XDECREF(value);
@@ -800,11 +827,13 @@ extern "C" HAILSTONE_EXPORT void OnUpdateImGui(void) {
     }
     ImGui::SetCurrentContext(static_cast<ImGuiContext*>(ctx));
     tl_in_draw = true;
+    tl_on_client = true; /* until the callbacks are dropped below: a finaliser may call mq too */
     for (const Entry& e : entries) {
         Script* prev_script = tl_script;
         bool prev_owned = tl_thread_owned;
         tl_script = e.owner;
         tl_thread_owned = false;
+        g_draw_textures.clear();
         PyObject* r = PyObject_CallNoArgs(e.fn);
         if (!r) {
             LogDrawError(e.name.c_str());
@@ -837,5 +866,6 @@ extern "C" HAILSTONE_EXPORT void OnUpdateImGui(void) {
         tl_script = prev_script;
         tl_thread_owned = prev_owned;
     }
+    tl_on_client = false;
     PyGILState_Release(gil);
 }
