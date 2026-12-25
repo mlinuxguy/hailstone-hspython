@@ -17,7 +17,7 @@ still used when the package does not carry one. See the repository `README.md` f
 
 ## Running a macro
 
-Put scripts in `scripts/python/` in the Hailstone folder beside `scripts/lua/`. `/python run` takes a bare name, which resolves to `<name>.py` or `<name>/__init__.py` there; paths are refused (see the sandbox rules below).
+Put scripts in `scripts/python/` in the Hailstone folder beside `scripts/lua/`. `/python run` takes a bare name, which resolves to `<name>.py` or `<name>/__init__.py` there; paths are refused (see the script restrictions below).
 
 | Command | What it does |
 |---|---|
@@ -101,7 +101,7 @@ callback.
 
 An uncaught exception is written to the client log (and stderr) as `HSPython: error in <where>:` followed
 by the full Python traceback, one `HSPython:   ` line per line, so a failure in an event handler or a
-callback names the script file, line and failing call. A sandbox refusal appears the same way as a
+callback names the script file, line and failing call. An audit-hook refusal appears the same way as a
 `PermissionError` with the refused path or action. `mq.log(text)` writes a `HSPython: <text>` line to the
 client's log (the run's `logs/<start>-<pid>_<character>_<server>.log`), and `print(...)` goes to stderr;
 both are useful for tracing which condition a macro reached.
@@ -116,9 +116,9 @@ both are useful for tracing which condition a macro reached.
   bindings with no Hailstone equivalent are not present.
 - Files: `src/PythonPlugin.cpp` (plugin entry and `/python`), `PythonThread.cpp` (threads,
   tick lending, events), `PythonInterface.cpp` (interpreter), `mq_module.cpp` (the `mq` module),
-  `ImguiModule.cpp` (the `imgui` module and `mq.imgui`), `PythonSandbox.cpp` (the script sandbox).
+  `ImguiModule.cpp` (the `imgui` module and `mq.imgui`), `PythonSandbox.cpp` (the audit hook).
 
-## Script folders and sandbox
+## Script folders and audit hook
 
 Python scripts follow the same rules as Lua scripts:
 
@@ -129,16 +129,23 @@ Python scripts follow the same rules as Lua scripts:
 - Each script can read and write only its own settings folder `scripts/config/<script name>/`, reached
   with `mq.config_dir()`. Relative paths passed to `open()` or `pathlib` resolve there, as `mq.configDir`
   does for Lua. Files are limited like Lua's settings: 8 MiB per file, 1000 files and 64 MiB per folder.
-- Everything else is refused with `PermissionError`, including paths reached through links or other
-  spellings, writes outside the script's folder, imports of `subprocess`, `socket`, `ctypes`, `msvcrt`,
-  `winreg`, `http`/`urllib`, and the matching `os` process/network calls. The sandbox is a CPython audit
-  hook installed for the life of the interpreter. The standard library, extension modules (`DLLs` on Windows,
-  `lib-dynload` on Linux), `site-packages` and stdlib zip files from `sys.path` are readable so ordinary modules like `re`,
-  `json` and `configparser` work; the rest of the game folder is not. Native extension modules
-  are loaded only from those runtime folders: any file-backed import outside them is refused
-  regardless of the file name, so a script cannot load a native module it wrote to `mq.config_dir()`
-  (even under an innocent name like `.dat`) or anywhere else it can reach. Threads a script starts inherit
-  its sandbox context, and `atexit` handlers and `__del__` finalisers stay sandboxed at shutdown.
+- The plugin installs a CPython audit hook for the life of the interpreter. It is an **allow list**: only
+  listed audit events (file operations inside the folders above, imports, threads, sqlite3 connects,
+  `shutil` copies and a few interpreter bookkeeping events) and listed top-level modules are permitted;
+  everything else is refused with `PermissionError`, including paths reached through links or other
+  spellings, writes outside the script's folder, process starts, network access, `ctypes`, `msvcrt`,
+  `_winapi`, `_posixsubprocess`, extension loading and adding audit hooks. `sqlite3.connect()` is limited
+  to `:memory:` or a path inside the script's config folder, and its `load_extension` is not permitted.
+  The standard library, extension modules (`DLLs` on Windows, `lib-dynload` on Linux), `site-packages`
+  and stdlib zip files from `sys.path` are readable so ordinary modules like `re`, `json` and
+  `configparser` work; the rest of the game folder is not. Native extension modules are loaded only from
+  those runtime folders: any file-backed import outside them is refused regardless of the file name, so a
+  script cannot load a native module it wrote to `mq.config_dir()` (even under an innocent name like
+  `.dat`) or anywhere else it can reach. Threads a script starts inherit its audit context, and `atexit`
+  handlers and `__del__` finalisers stay subject to the hook at shutdown. There is no trusted-scope bypass:
+  a thread without a live script context is refused outright.
+- This is a guardrail, not a security boundary. The audit hook runs inside the same process, and native
+  code, memory corruption or CPython C-API access can bypass it. Do not run untrusted Python macros.
 
 ## Drawing with Dear ImGui
 

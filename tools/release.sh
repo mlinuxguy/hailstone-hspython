@@ -132,6 +132,12 @@ else
   libpath=$build/hspython/$lib
   [ -f "$libpath" ] || die "plugin library not found at $libpath"
   cp "$libpath" "$stage/"
+  # The package ships the plugin's own licence and notices for everything it bundles.
+  imgui=${IMGUI:-$client/build/_deps/imgui-src}
+  cp "$here/LICENSE" "$stage/LICENSE"
+  cp "$here/THIRD_PARTY_NOTICES.txt" "$stage/THIRD_PARTY_NOTICES.txt"
+  cp "$client/sdk/LICENSE" "$stage/SDK-license.txt"
+  cp "$imgui/LICENSE.txt" "$stage/ImGui-license.txt"
 
   # Every package carries its Python runtime in python/ beside the plugin, so a player needs nothing beside
   # hailstone.exe. Windows: delay-loaded python3XY.dll and a zipped stdlib. Linux: an install layout with
@@ -158,7 +164,7 @@ python3 "$(native "$client")/tools/make_addon.py" \
   ${bundles[@]+"${bundles[@]}"} \
   --author "mlinuxguy" \
   --description "Run Python macros in Hailstone: embedded CPython with mq and imgui modules beside Lua scripts." \
-  --min-client "0.7.8-beta" \
+  --min-client "0.7.9-beta" \
   --out "$(native "$out")"
 
 if [ -n "$sign" ]; then

@@ -36,10 +36,11 @@ SKIP_LIB_DIRS = {
     "telnetlib", "webbrowser", "multiprocessing", "dbm", "wsgiref", "distutils", "email/test", "encodings/test",
 }
 # Extension modules that pull in Tk, Tcl or the test suite; they cost size and are never used by macros.
-SKIP_PYD_PREFIXES = ("_tkinter", "_test", "_ctypes_test", "tcl", "tk")
-SKIP_DLL_PREFIXES = ("tcl", "tk", "python3", "python_lib", "vcruntime", "ucrtbase", "api-ms-")
+SKIP_PYD_PREFIXES = ("_tkinter", "_test", "_ctypes_test", "tcl", "tk", "_ssl", "_hashlib")
+SKIP_DLL_PREFIXES = ("tcl", "tk", "python3", "python_lib", "vcruntime", "ucrtbase", "api-ms-",
+                     "libcrypto", "libssl")
 # Linux lib-dynload modules that pull in Tk/Tcl or ncurses, which the bundle does not carry.
-SKIP_SO_PREFIXES = ("_tkinter", "_test", "_ctypes_test", "_curses", "tcl", "tk")
+SKIP_SO_PREFIXES = ("_tkinter", "_test", "_ctypes_test", "_curses", "tcl", "tk", "_ssl", "_hashlib")
 # Python files/data a macro runtime may import from the standard library.
 KEEP_SUFFIXES = (".py", ".txt", ".dat", ".json", ".cfg", ".pyi")
 

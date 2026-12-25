@@ -108,9 +108,10 @@ static void ReapFinished() {
     }
 }
 
-/* Install the Lua-equivalent sandbox once, after the interpreter starts. Scripts
- * get scripts/python and scripts/python_modules read-only plus their own
- * scripts/config/<name>/ folder; network, subprocess and outside paths are refused. */
+/* Install the script restrictions once, after the interpreter starts. Scripts get
+ * scripts/python and scripts/python_modules read-only plus their own
+ * scripts/config/<name>/ folder; an in-process CPython audit hook allows only listed
+ * modules/events/paths. It is a guardrail, not a security boundary. */
 static void EnsureSandbox() {
     static bool installed = false;
     if (installed) return;
@@ -119,7 +120,6 @@ static void EnsureSandbox() {
     size_t slash = dir.find_last_of("/\\");
     if (slash != std::string::npos) modules = dir.substr(0, slash + 1) + "python_modules";
     PyGILState_STATE gil = PyGILState_Ensure();
-    TrustedScope trusted;
     if (SandboxInstall(dir, modules)) installed = true;
     PyGILState_Release(gil);
 }

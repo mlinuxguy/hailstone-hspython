@@ -2,7 +2,8 @@
 
 HSPython is a Hailstone plugin add-on that embeds CPython in the client so Python macros can run beside Lua scripts.
 It exposes a `mq` module for chat, commands, parsing, delays, events, game state and Dear ImGui drawing, with scripts
-kept in `scripts/python/` and a default-deny sandbox mirroring the Lua host's limits.
+kept in `scripts/python/`. A CPython audit hook limits scripts to the script folders, a fixed module/event allow list
+and a process/network/extension-loading refusal set — a guardrail, not a security boundary.
 
 The plugin is built against Hailstone's MIT-licensed `sdk/` and the client's Dear ImGui 1.93.0 sources, following the
 other out-of-tree plugins such as `hailstone-nms` and `hailstone-gems`. Full usage and API notes are in
@@ -31,7 +32,7 @@ cmake --install build --prefix ../hailstone-client/build/hailstone --component h
 ```
 
 The output is `build/hspython/hspython.dll` (`.so`/`.dylib` on Linux/macOS). Install places it in
-`plugins/hspython/` with the SDK and ImGui licence notices. On Linux, install the plugin as
+`plugins/hspython/` with the plugin licence and the SDK/ImGui/third-party notices. On Linux, install the plugin as
 `plugins/hspython/hspython.so` beside the client, and put Python scripts under `scripts/python/` beside it
 (`scripts/python/ClickyList.py`, etc.). `tools/release.sh <version>` builds the current platform, stages its
 bundled Python runtime, packs the add-on with the client's `tools/make_addon.py`, and signs `hailstone-addon.txt`

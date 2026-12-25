@@ -8,7 +8,7 @@
 # HAILSTONE_CLIENT_DIR is a checkout of hailstone-client that has been configured once (its build/_deps/imgui-src
 # holds the client's Dear ImGui sources); the client's sdk/ is the only part of its code the plugin compiles against.
 cmake_minimum_required(VERSION 3.24)
-project(hspython VERSION 0.1.4 LANGUAGES CXX)
+project(hspython VERSION 0.1.5 LANGUAGES CXX)
 
 set(HAILSTONE_CLIENT_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../hailstone-client" CACHE PATH
     "A checkout of hailstone-client (its sdk/ and its Dear ImGui 1.93.0 sources)")
@@ -100,3 +100,5 @@ endif()
 install(TARGETS hspython LIBRARY DESTINATION plugins/hspython COMPONENT hspython EXCLUDE_FROM_ALL)
 install(FILES "${HAILSTONE_SDK_DIR}/LICENSE" DESTINATION plugins/hspython RENAME SDK-license.txt COMPONENT hspython)
 install(FILES "${IMGUI}/LICENSE.txt" DESTINATION plugins/hspython RENAME ImGui-license.txt COMPONENT hspython)
+install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/LICENSE" DESTINATION plugins/hspython COMPONENT hspython)
+install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/THIRD_PARTY_NOTICES.txt" DESTINATION plugins/hspython COMPONENT hspython)

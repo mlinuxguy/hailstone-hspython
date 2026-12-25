@@ -31,7 +31,7 @@
 #include <thread>
 #include <vector>
 
-#define HSPYTHON_VERSION "0.1.4"
+#define HSPYTHON_VERSION "0.1.5"
 
 /* The client's host API table, captured in InitializePlugin. */
 extern const PluginHostApi* g_host;
@@ -107,14 +107,9 @@ extern thread_local uint64_t tl_grant;
 extern thread_local Script* tl_script;
 /* tl_script was set by mq._thread_bind on a thread created from Python; cleared on exit. */
 extern thread_local bool tl_thread_owned;
-/* True while the plugin itself is calling into Python (bootstrap, finalisation, error
- * logging, draw-callback plumbing). Only consulted while tl_script is null. */
-extern thread_local bool tl_trusted;
-struct TrustedScope {
-    bool prev;
-    TrustedScope() : prev(tl_trusted) { tl_trusted = true; }
-    ~TrustedScope() { tl_trusted = prev; }
-};
+/* There is no trusted-scope bypass: the audit hook checks every call on a thread with a
+ * script context and refuses every audited event on a thread without one. Plugin code
+ * must therefore never run script callbacks while it is setting up or tearing down. */
 extern std::atomic<uint64_t> g_lend_epoch;
 
 /* True while this thread holds a tick the client is actually lending. A script that

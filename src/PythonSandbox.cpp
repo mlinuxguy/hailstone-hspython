@@ -18,8 +18,6 @@ namespace pyhost {
 
 namespace fs = std::filesystem;
 
-thread_local bool tl_trusted = false;
-
 static std::string g_scripts_dir;
 static std::string g_modules_dir;
 // Python runtime read roots captured from sys.path at SandboxInstall: the stdlib,
@@ -266,7 +264,7 @@ static bool IsWriteMode(PyObject* mode, PyObject* flags) {
 
 static bool CheckEventPath(const char* event, PyObject* args) {
     const Script* s = tl_script;
-    if (!s) return true; // interpreter/plugin internals, not a script
+    if (!s) return Deny("HSPython sandbox: no script context");
     const Py_ssize_t n = args ? PyTuple_GET_SIZE(args) : 0;
     auto path_arg = [&](Py_ssize_t i, std::string& out) -> bool {
         if (i >= n) return false;
@@ -310,19 +308,40 @@ static bool CheckEventPath(const char* event, PyObject* args) {
             return false;
         }
         if (write) {
-            std::string key = Canonical(fs::path(std::string(path)));
-            fs::path real;
             // Look up the canonical form for the quota check.
             std::error_code ec;
             fs::path c = fs::weakly_canonical(fs::path(std::string(path)), ec);
-            real = ec ? fs::path(std::string(path)) : c;
+            fs::path real = ec ? fs::path(std::string(path)) : c;
             if (!CheckWriteQuota(s, real.generic_string())) return false;
         }
         return true;
     }
-    if (std::strcmp(event, "os.listdir") == 0 || std::strcmp(event, "os.scandir") == 0 ||
-        std::strcmp(event, "glob.glob") == 0 || std::strcmp(event, "pathlib.Path.glob") == 0)
+    if (std::strcmp(event, "sqlite3.connect") == 0) {
+        if (n < 1) return Deny("HSPython sandbox: sqlite3.connect refused: no database");
+        PyObject* db_obj = PyTuple_GET_ITEM(args, 0);
+        if (!db_obj || db_obj == Py_None || ArgIsInt(db_obj)) return Deny("HSPython sandbox: sqlite3.connect refused: database must be a path");
+        std::string db;
+        if (!PtToString(db_obj, db)) return Deny("HSPython sandbox: sqlite3.connect refused: database must be a path");
+        if (db == ":memory:") return true;
+        std::string why;
+        if (!CheckPath(s, db, true, why)) {
+            std::string msg = std::string("HSPython sandbox: sqlite3.connect refused: ") + why;
+            PyErr_SetString(PyExc_PermissionError, msg.c_str());
+            return false;
+        }
+        std::error_code ec;
+        fs::path c = fs::weakly_canonical(fs::path(db), ec);
+        fs::path real = ec ? fs::path(db) : c;
+        return CheckWriteQuota(s, real.generic_string());
+    }
+    if (std::strcmp(event, "os.listdir") == 0 || std::strcmp(event, "os.scandir") == 0)
         return check(0, false);
+    // glob's second path argument is root_dir (index 2 in both the public and internal event).
+    if (std::strcmp(event, "glob.glob") == 0 || std::strcmp(event, "glob.glob/2") == 0)
+        return check(0, false) && check(2, false);
+    // pathlib.Path.glob's first argument is a Path object, not a string. It always reaches the
+    // filesystem through os.scandir (checked above), so no extra check is needed here.
+    if (std::strcmp(event, "pathlib.Path.glob") == 0) return true;
     if (std::strcmp(event, "os.mkdir") == 0 || std::strcmp(event, "os.remove") == 0 ||
         std::strcmp(event, "os.rmdir") == 0 || std::strcmp(event, "os.truncate") == 0 ||
         std::strcmp(event, "os.chmod") == 0 || std::strcmp(event, "os.chown") == 0 ||
@@ -331,68 +350,126 @@ static bool CheckEventPath(const char* event, PyObject* args) {
     if (std::strcmp(event, "os.rename") == 0 || std::strcmp(event, "os.link") == 0 ||
         std::strcmp(event, "os.symlink") == 0)
         return check(0, true) && check(1, true);
+    if (std::strcmp(event, "shutil.copyfile") == 0 || std::strcmp(event, "shutil.copymode") == 0 ||
+        std::strcmp(event, "shutil.copystat") == 0 || std::strcmp(event, "shutil.copytree") == 0 ||
+        std::strcmp(event, "shutil.move") == 0)
+        return check(0, false) && check(1, true);
+    if (std::strcmp(event, "shutil.rmtree") == 0) return check(0, true);
     if (std::strcmp(event, "os.chdir") == 0) return Deny("HSPython sandbox: os.chdir is not allowed; use mq.config_dir()");
     (void)path_arg;
     return true;
 }
 
-static bool IsBlockedModule(const char* name) {
-    static const char* const kBlocked[] = {
-        "subprocess", "socket", "_socket", "ssl", "_ssl", "ctypes", "_ctypes", "cffi",
-        "multiprocessing", "_multiprocessing", "concurrent", "pty", "msvcrt", "_winapi",
-        "winreg", "_winreg", "nt", "asyncio", "http", "urllib", "ftplib", "smtplib",
-        "poplib", "imaplib", "nntplib", "telnetlib", "webbrowser", "xmlrpc", "pip",
+/* Modules a script may import, by top-level package name. Anything not listed is refused:
+ * this is an allow list, not a block list (so modules preloaded into sys.modules such as
+ * _winapi, and platform-specific starters such as _posixsubprocess, are covered too). */
+static bool IsAllowedModule(const char* name) {
+    static const char* const kAllowed[] = {
+        "__future__", "_abc", "_ast", "_bisect", "_blake2", "_bz2", "_codecs", "_collections",
+        "_collections_abc", "_colorize", "_compat_pickle", "_compression", "_contextvars", "_csv",
+        "_datetime", "_decimal", "_functools", "_hashlib", "_heapq", "_hmac", "_io", "_json",
+        "_locale", "_lzma", "_md5", "_opcode", "_opcode_metadata", "_operator", "_pickle",
+        "_py_warnings", "_queue", "_random", "_sha1", "_sha2", "_sha3", "_sqlite3", "_sre",
+        "_statistics", "_string", "_struct", "_thread", "_tokenize", "_typing", "_types",
+        "_weakref", "_weakrefset", "_zstd", "abc", "annotationlib", "array", "ast", "atexit",
+        "base64", "binascii", "bisect", "builtins", "bz2", "calendar", "cmath", "codeop",
+        "collections", "colorsys", "compression", "configparser", "contextlib", "copy", "copyreg",
+        "csv", "dataclasses", "datetime", "decimal", "difflib", "dis", "encodings", "enum",
+        "errno", "fcntl", "fnmatch", "fractions", "functools", "gc", "genericpath", "getopt",
+        "gettext", "glob", "grp", "gzip", "hashlib", "heapq", "hmac", "html", "imgui", "importlib",
+        "inspect", "io", "itertools", "json", "keyword", "linecache", "locale", "logging", "lzma",
+        "math", "mq", "nt", "ntpath", "numbers", "opcode", "operator", "os", "pathlib", "pickle",
+        "pprint", "posix", "posixpath", "pwd", "queue", "random", "re", "reprlib", "shlex",
+        "shutil", "sqlite3", "sre_compile", "sre_constants", "sre_parse", "stat", "statistics",
+        "string", "struct", "sys", "textwrap", "threading", "time", "token", "tokenize",
+        "traceback", "types", "typing", "unicodedata", "warnings", "weakref", "zipfile",
+        "zipimport", "zlib",
     };
-    for (const char* b : kBlocked) {
-        if (std::strcmp(name, b) == 0) return true;
-        const size_t bl = std::strlen(b);
-        if (std::strncmp(name, b, bl) == 0 && name[bl] == '.') return true;
+    if (!name || !*name) return false;
+    const char* dot = std::strchr(name, '.');
+    const size_t len = dot ? (size_t)(dot - name) : std::strlen(name);
+    for (const char* a : kAllowed) {
+        if (std::strlen(a) == len && std::strncmp(name, a, len) == 0) return true;
     }
     return false;
 }
 
-static bool IsBlockedEvent(const char* event) {
-    static const char* const kExact[] = {
-        "os.system", "os.exec", "os.spawn", "os.posix_spawn", "os.fork", "os.forkpty",
-        "os.kill", "os.killpg", "os.startfile", "os.add_dll_directory",
-        "subprocess.Popen", "pty.spawn", "sys.addaudithook", "sys.settrace",
-        /* SQLite can dlopen arbitrary shared libraries through load_extension(). */
-        "sqlite3.load_extension", "sqlite3.enable_load_extension",
+/* Audit events a script may raise. Every other event (process starts, dlopen, network,
+ * extension loading, adding audit hooks, sqlite load_extension, ...) is refused. */
+static bool IsAllowedEvent(const char* event) {
+    static const char* const kAllowed[] = {
+        "_thread.start_new_thread", "_thread.start_joinable_thread", "builtins.id", "compile",
+        "exec", "function.__new__", "glob.glob", "glob.glob/2", "import", "marshal.loads",
+        "object.__getattr__", "object.__setattr__", "open", "os.chmod", "os.chown", "os.link",
+        "os.listdir", "os.mkdir", "os.rename", "os.remove", "os.rmdir", "os.scandir",
+        "os.symlink", "os.truncate", "os.utime", "pathlib.Path.glob", "shutil.copymode",
+        "shutil.copystat", "shutil.copyfile", "shutil.copytree", "shutil.move", "shutil.rmtree",
+        "sqlite3.connect", "sqlite3.connect/handle", "sys._getframe", "sys._getframemodulename",
+        "sys.unraisablehook", "time.sleep",
     };
-    for (const char* e : kExact)
+    for (const char* e : kAllowed)
         if (std::strcmp(event, e) == 0) return true;
-    static const char* const kPrefix[] = {"socket.", "ctypes.", "urllib.", "http.", "ftplib.",
-                                          "smtplib.", "webbrowser.", "winreg."};
-    for (const char* p : kPrefix) {
-        const size_t pl = std::strlen(p);
-        if (std::strncmp(event, p, pl) == 0) return true;
-    }
-    // os.exec has suffixed variants on some builds.
-    if (std::strncmp(event, "os.exec", 7) == 0 && (event[7] == 0 || event[7] == 'v' || event[7] == 'l' || event[7] == 'e'))
-        return true;
     return false;
+}
+
+/* A script may import the shared helpers placed in scripts/python_modules/ by name, even
+ * though arbitrary module names are not on the stdlib allow list. The check only accepts a
+ * real .py source file (or package __init__.py) inside that folder; native modules are
+ * still governed by the runtime-path check above. */
+static bool IsSharedScriptModule(const std::string& name) {
+    if (g_modules_dir.empty() || name.empty()) return false;
+    std::error_code ec;
+    const fs::path root = fs::weakly_canonical(fs::path(g_modules_dir), ec);
+    if (ec || !fs::is_directory(root, ec)) return false;
+    const std::string root_key = PathKey(root.generic_string());
+    fs::path rel;
+    size_t start = 0;
+    while (true) {
+        const size_t dot = name.find('.', start);
+        const std::string part = name.substr(start, dot == std::string::npos ? std::string::npos : dot - start);
+        if (part.empty() || part == "." || part == "..") return false;
+        for (char c : part)
+            if (!(std::isalnum((unsigned char)c) || c == '_')) return false;
+        rel /= part;
+        if (dot == std::string::npos) break;
+        start = dot + 1;
+    }
+    auto inside = [&](const fs::path& file) {
+        std::error_code e;
+        const fs::path c = fs::weakly_canonical(file, e);
+        return !e && fs::is_regular_file(c, e) && SameOrInside(root_key, Canonical(c));
+    };
+    fs::path file = root / rel;
+    file += ".py";
+    if (inside(file)) return true;
+    return inside(root / rel / "__init__.py");
 }
 
 static int AuditHook(const char* event, PyObject* args, void*) {
     if (!event) return 0;
-    /* Fail closed: only the plugin's own interpreter plumbing runs unowned. Any other thread
-     * (a C thread, or one started before a script context was attached) is refused outright,
-     * so no Python code can slip past the checks below by finding a thread with no tl_script. */
+    /* Fail closed and never exempt a trusted scope: only a thread carrying its script's
+     * context (tl_script, inherited by threads a script starts) may raise a permitted event.
+     * Anything else -- plugin teardown, an unbound raw thread, error formatting on an
+     * unowned thread -- is refused outright. */
     if (!tl_script) {
-        if (tl_trusted) return 0;
         std::string msg = std::string("HSPython sandbox: ") + event +
                           " is not allowed: this thread has no script context";
         PyErr_SetString(PyExc_PermissionError, msg.c_str());
         return -1;
     }
-    if (IsBlockedEvent(event)) {
+    if (!IsAllowedEvent(event)) {
         std::string msg = std::string("HSPython sandbox: ") + event + " is not allowed for scripts";
         PyErr_SetString(PyExc_PermissionError, msg.c_str());
         return -1;
     }
     if (std::strcmp(event, "import") == 0 && args && PyTuple_GET_SIZE(args) > 0) {
         std::string mod;
-        if (PtToString(PyTuple_GET_ITEM(args, 0), mod) && IsBlockedModule(mod.c_str())) {
+        if (!PtToString(PyTuple_GET_ITEM(args, 0), mod) || mod.empty()) {
+            std::string msg = "HSPython sandbox: import of an unnamed module is not allowed";
+            PyErr_SetString(PyExc_PermissionError, msg.c_str());
+            return -1;
+        }
+        if (!IsAllowedModule(mod.c_str()) && !IsSharedScriptModule(mod)) {
             std::string msg = "HSPython sandbox: import of '" + mod + "' is not allowed";
             PyErr_SetString(PyExc_PermissionError, msg.c_str());
             return -1;
@@ -452,15 +529,22 @@ static const char* const kSandboxBootstrap =
     // binds the parent script's owner token (clearing it on exit) and keeps the Script alive
     // until the child has finished.
     "import mq as _mq, threading as _mq_threading, _thread as _mq_thread\n"
-    "def _mq_wrap_thread(starter):\n"
+    "_mq_token_fn = _mq._thread_owner_token\n"
+    "_mq_bind_fn = _mq._thread_bind\n"
+    "_mq_unbind_fn = _mq._thread_unbind\n"
+    "for _mq_n in ('_thread_owner_token', '_thread_bind', '_thread_unbind'):\n"
+    "    if hasattr(_mq, _mq_n):\n"
+    "        delattr(_mq, _mq_n)\n"
+    "del _mq_n\n"
+    "def _mq_wrap_thread(starter, _token_fn=_mq_token_fn, _bind_fn=_mq_bind_fn, _unbind_fn=_mq_unbind_fn):\n"
     "    def _mq_thread_entry(fn, *args, **kwargs):\n"
-    "        _token = _mq._thread_owner_token()\n"
+    "        _token = _token_fn()\n"
     "        def _mq_run(*ra, **rk):\n"
-    "            _mq._thread_bind(_token)\n"
+    "            _bind_fn(_token)\n"
     "            try:\n"
     "                return fn(*ra, **rk)\n"
     "            finally:\n"
-    "                _mq._thread_unbind()\n"
+    "                _unbind_fn()\n"
     "        return starter(_mq_run, *args, **kwargs)\n"
     "    try:\n"
     "        _mq_thread_entry.__name__ = starter.__name__\n"
@@ -474,7 +558,23 @@ static const char* const kSandboxBootstrap =
     "for _mq_n in ('start_new_thread', 'start_new', 'start_joinable_thread'):\n"
     "    if hasattr(_mq_thread, _mq_n):\n"
     "        setattr(_mq_thread, _mq_n, _mq_wrap_thread(getattr(_mq_thread, _mq_n)))\n"
-    "del _mq_n, _mq_wrap_thread\n";
+    "del _mq_n, _mq_wrap_thread, _mq, _mq_threading, _mq_thread\n"
+    "del _mq_token_fn, _mq_bind_fn, _mq_unbind_fn\n"
+    "import sys as _mq_sys\n"
+    "def _mq_refuse_addaudithook(*args, **kwargs):\n"
+    "    raise PermissionError('HSPython sandbox: sys.addaudithook is not allowed')\n"
+    "_mq_sys.addaudithook = _mq_refuse_addaudithook\n"
+    "_mq_sys.modules.pop('_winapi', None)\n"
+    "import shutil as _mq_shutil\n"
+    "_mq_wapi = _mq_sys.modules.get('_winapi')\n"
+    "if _mq_wapi is not None:\n"
+    "    for _mq_n in list(dir(_mq_wapi)):\n"
+    "        if not _mq_n.isupper() and _mq_n not in ('NeedCurrentDirectoryForExePath', '__name__', '__doc__', '__spec__', '__loader__', '__package__'):\n"
+    "            try: delattr(_mq_wapi, _mq_n)\n"
+    "            except Exception: pass\n"
+    "    _mq_sys.modules.pop('_winapi', None)\n"
+    "import pathlib as _mq_pathlib\n"
+    "del _mq_pathlib, _mq_shutil, _mq_wapi, _mq_sys, _mq_refuse_addaudithook\n";
 
 static void CollectRuntimeRoots() {
     g_runtime_roots.clear();
@@ -522,10 +622,6 @@ static void CollectRuntimeRoots() {
 bool SandboxInstall(const std::string& scripts_dir, const std::string& modules_dir) {
     g_scripts_dir = scripts_dir;
     g_modules_dir = modules_dir;
-    if (PySys_AddAuditHook(AuditHook, nullptr) != 0) {
-        PyErr_Clear();
-        return false;
-    }
     if (!g_modules_dir.empty()) {
         PyObject* path = PySys_GetObject("path"); // borrowed
         if (path && PyList_Check(path)) {
@@ -537,6 +633,9 @@ bool SandboxInstall(const std::string& scripts_dir, const std::string& modules_d
         }
     }
     CollectRuntimeRoots();
+    /* Bootstrap first: it imports the stdlib modules and mq helpers it needs, and removes
+     * the private thread helpers from mq (the wrappers keep private references). Install the
+     * audit hook only afterwards so no script-visible operation runs unchecked. */
     if (PyRun_SimpleString(kSandboxBootstrap) != 0) {
         PyErr_Clear();
         return false;
@@ -544,7 +643,14 @@ bool SandboxInstall(const std::string& scripts_dir, const std::string& modules_d
     // Drop pycache writing in the script folders: bytecode is never written by scripts
     // (the interpreter already has write_bytecode = 0), and sys.dont_write_bytecode
     // covers imports of scripts' own modules.
-    PyRun_SimpleString("import sys; sys.dont_write_bytecode = True");
+    if (PyRun_SimpleString("import sys; sys.dont_write_bytecode = True") != 0) {
+        PyErr_Clear();
+        return false;
+    }
+    if (PySys_AddAuditHook(AuditHook, nullptr) != 0) {
+        PyErr_Clear();
+        return false;
+    }
     return true;
 }
 

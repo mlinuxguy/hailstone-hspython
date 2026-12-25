@@ -684,7 +684,7 @@ void ImguiShutdown() {
         for (auto& w : g_windows) dropped.push_back(w.fn);
         g_windows.clear();
     }
-    /* No TrustedScope: dropping callback closures can run script finalisers, which must
+    /* Dropping callback closures can run script finalisers, which must
      * stay under the fail-closed audit hook even during plugin shutdown. */
     for (PyObject* fn : dropped) Py_XDECREF(fn);
     PyGILState_Release(gil);
@@ -783,9 +783,8 @@ extern "C" HAILSTONE_EXPORT void OnUpdateImGui(void) {
     if (!ctx) return;
 
     PyGILState_STATE gil = PyGILState_Ensure();
-    /* Do not mark the refresh trusted: callbacks, their return values, exception
-     * formatting and dropped callback objects all run script code and are attributed to
-     * the owning script below. */
+    /* Callbacks, their return values, exception formatting and dropped callback objects
+     * all run script code and are attributed to the owning script below. */
     struct Entry {
         std::string name;
         PyObject* fn;

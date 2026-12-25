@@ -221,7 +221,9 @@ static std::string FormatException(PyObject* type, PyObject* value, PyObject* tb
 }
 
 void LogPythonError(const char* where) {
-    TrustedScope trusted;
+    /* No trusted scope: formatting the exception can call a script's own __str__ and
+     * helpers, and every audited operation they perform must go through the same hook as
+     * the script itself. Callers on script threads already have tl_script set. */
     PyObject *type = nullptr, *value = nullptr, *tb = nullptr;
     PyErr_Fetch(&type, &value, &tb);
     PyErr_NormalizeException(&type, &value, &tb);
@@ -365,9 +367,8 @@ void RunScriptThread(Script* s) {
     ClearHandlers(s);
     ImguiScriptEnd(s);
     tl_script = nullptr;
-    /* Release the GIL without the trusted bit: anything the interpreter runs from here
-     * (pending calls, GC finalisers from this thread state) is still script code and must
-     * stay under the fail-closed audit hook, not escape as plugin teardown. */
+    /* Release the GIL; anything the interpreter runs from here (pending calls, GC
+     * finalisers from this thread state) just lost its script context and must fail closed. */
     PyGILState_Release(gil);
 }
 
