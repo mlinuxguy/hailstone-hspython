@@ -8,8 +8,8 @@
  *     plugins are plain shared libraries built by the client's CMake, so this plugin
  *     links the system embedding library (FindPython3 Development.Embed) and expects
  *     the matching python3xx runtime beside hailstone (CMake copies it there).
- *   - The `mq` module is a plain C extension module (mq_module.cpp), registered as a
- *     built-in, instead of a pybind11 module on disk.
+ *   - The `mq` module is a plain C extension module (mq_module.cpp), put in sys.modules
+ *     when the interpreter starts, instead of a pybind11 module on disk.
  */
 #include "PythonInterface.h"
 
@@ -29,6 +29,7 @@
 namespace pyhost {
 
 static bool g_up = false;
+static bool g_start_failed = false; /* CPython ends the process when a failed start is tried again */
 static PyThreadState* g_main = nullptr;
 
 static std::string ExeDir() {
@@ -68,6 +69,19 @@ static std::string PluginDir(const void* addr) {
     return slash == std::string::npos ? std::string() : p.substr(0, slash + 1);
 }
 
+/* Puts the plugin's own modules in sys.modules, where `import mq` finds them. PyImport_AppendInittab is not used: the
+ * Python library outlives an unloaded plugin and would keep pointers into it, which crash the next start. */
+static bool AddModule(const char* name, PyObject* (*create)()) {
+    PyObject* m = create();
+    const bool ok = m && PyDict_SetItemString(PyImport_GetModuleDict(), name, m) == 0;
+    Py_XDECREF(m);
+    if (!ok) {
+        PyErr_Clear();
+        std::fprintf(stderr, "HSPython: cannot create the module %s\n", name);
+    }
+    return ok;
+}
+
 static bool HasFile(const std::string& path) {
     FILE* f = std::fopen(path.c_str(), "rb");
     if (!f) return false;
@@ -90,15 +104,14 @@ static bool IsBundledHome(const std::string& candidate, const char* zipname) {
 
 bool Interface::Start() {
     if (g_up) return true;
-    if (!Py_IsInitialized()) {
-        if (PyImport_AppendInittab("mq", CreateMqModule) != 0) {
-            std::fprintf(stderr, "HSPython: PyImport_AppendInittab(mq) failed\n");
-            return false;
-        }
-        if (PyImport_AppendInittab("imgui", CreateImguiModule) != 0) {
-            std::fprintf(stderr, "HSPython: PyImport_AppendInittab(imgui) failed\n");
-            return false;
-        }
+    if (g_start_failed) return false;
+    if (Py_IsInitialized()) {
+        /* Not ours: another build of the plugin was unloaded while a script of its own still ran, and left its
+         * interpreter up. That one cannot be shared or restarted. */
+        std::fprintf(stderr, "HSPython: an earlier copy of the plugin still has a script running; restart Hailstone\n");
+        return false;
+    }
+    {
         PyConfig config;
         PyConfig_InitPythonConfig(&config);
         config.parse_argv = 0;
@@ -124,18 +137,20 @@ bool Interface::Start() {
                 if (IsBundledHome(candidate, zipname)) home = candidate;
             }
         }
-        if (!home.empty()) {
 #if defined(__linux__)
-            /* The client loads plugins RTLD_LOCAL, so the libpython this plugin links through NEEDED stays out of the
-             * global symbol scope; extension modules in lib-dynload/ resolve Python symbols from the global scope.
-             * Promote the bundled library before the interpreter starts (a second dlopen of the loaded object). */
-            {
-                char libname[64];
-                std::snprintf(libname, sizeof(libname), "/lib/libpython%d.%d.so.1.0", PY_MAJOR_VERSION, PY_MINOR_VERSION);
-                void* promoted = dlopen((home + libname).c_str(), RTLD_NOW | RTLD_GLOBAL);
-                if (!promoted) std::fprintf(stderr, "HSPython: cannot promote %s%s: %s\n", home.c_str(), libname, dlerror());
-            }
+        /* The client loads plugins RTLD_LOCAL, so the libpython this plugin links through NEEDED stays out of the
+         * global symbol scope; extension modules in lib-dynload/ resolve Python symbols from the global scope.
+         * Promote the library before the interpreter starts (a second dlopen of the loaded object): the bundled one
+         * by its path, an installed Python's by its name. */
+        {
+            char libname[64];
+            std::snprintf(libname, sizeof(libname), "libpython%d.%d.so.1.0", PY_MAJOR_VERSION, PY_MINOR_VERSION);
+            const std::string libpath = home.empty() ? std::string(libname) : home + "/lib/" + libname;
+            void* promoted = dlopen(libpath.c_str(), RTLD_NOW | RTLD_GLOBAL);
+            if (!promoted) std::fprintf(stderr, "HSPython: cannot promote %s: %s\n", libpath.c_str(), dlerror());
+        }
 #endif
+        if (!home.empty()) {
             PyConfig_SetBytesString(&config, &config.home, home.c_str());
             /* Explicit search path: the add-on's runtime is not adjacent to the executable the way a normal install
              * is. Windows: a zipped stdlib plus DLLs/ beside python3xx.dll. POSIX: an install layout, lib/pythonX.Y
@@ -168,10 +183,16 @@ bool Interface::Start() {
         if (!PyStatus_Exception(st)) st = Py_InitializeFromConfig(&config);
         PyConfig_Clear(&config);
         if (PyStatus_Exception(st)) {
+            g_start_failed = true;
+            Pin(); /* so a reloaded plugin still knows */
             std::fprintf(stderr, "HSPython: cannot start Python: %s\n",
                          st.err_msg ? st.err_msg : "unknown error");
             return false;
         }
+    }
+    if (!AddModule("mq", CreateMqModule) || !AddModule("imgui", CreateImguiModule)) {
+        Py_FinalizeEx();
+        return false;
     }
     g_main = PyEval_SaveThread(); /* scripts run on their own threads, GIL released here */
     g_up = true;
@@ -194,6 +215,18 @@ void Interface::Stop() {
 }
 
 bool Interface::IsUp() { return g_up; }
+
+bool Interface::Pin() {
+    const void* self = reinterpret_cast<const void*>(&Interface::Pin);
+#if defined(_WIN32)
+    HMODULE mod = nullptr;
+    return GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+                              reinterpret_cast<LPCSTR>(self), &mod) != 0;
+#else
+    Dl_info info;
+    return dladdr(self, &info) && info.dli_fname && dlopen(info.dli_fname, RTLD_NOW | RTLD_NOLOAD | RTLD_NODELETE);
+#endif
+}
 
 const char* Interface::Version() { return Py_GetVersion(); }
 

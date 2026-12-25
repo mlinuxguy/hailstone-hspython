@@ -84,7 +84,9 @@ if(APPLE)
 endif()
 if(MSVC)
   target_compile_options(hspython PRIVATE /W4 /permissive- /utf-8)
-  target_compile_definitions(hspython PRIVATE _CRT_SECURE_NO_WARNINGS)
+  # The plugin runs on the client's msvcp140.dll or the system's, which may be older than this compiler. An older one
+  # cannot lock a std::mutex made by the constexpr constructor; the client is built with this definition too.
+  target_compile_definitions(hspython PRIVATE _CRT_SECURE_NO_WARNINGS _DISABLE_CONSTEXPR_MUTEX_CONSTRUCTOR)
 else()
   target_compile_options(hspython PRIVATE -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wno-sign-conversion
       -Wno-missing-field-initializers)
@@ -95,6 +97,19 @@ if(WIN32)
   add_custom_command(TARGET hspython POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_if_different $<TARGET_RUNTIME_DLLS:hspython> $<TARGET_FILE_DIR:hspython>
     COMMAND_EXPAND_LISTS)
+endif()
+
+option(HSPYTHON_TESTS "Build tests/host_test.cpp: the plugin run over a stand-in for the client" OFF)
+if(HSPYTHON_TESTS)
+  enable_testing()
+  add_executable(host_test tests/host_test.cpp)
+  target_include_directories(host_test PRIVATE "${HAILSTONE_SDK_DIR}")
+  target_compile_features(host_test PRIVATE cxx_std_20)
+  target_link_libraries(host_test PRIVATE hspython_imgui ${CMAKE_DL_LIBS})
+  if(MSVC)
+    target_compile_definitions(host_test PRIVATE _CRT_SECURE_NO_WARNINGS _DISABLE_CONSTEXPR_MUTEX_CONSTRUCTOR)
+  endif()
+  add_test(NAME host_test COMMAND host_test $<TARGET_FILE:hspython> "${CMAKE_BINARY_DIR}/host_test_work")
 endif()
 
 install(TARGETS hspython LIBRARY DESTINATION plugins/hspython COMPONENT hspython EXCLUDE_FROM_ALL)

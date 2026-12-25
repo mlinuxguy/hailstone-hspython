@@ -278,7 +278,14 @@ static bool CheckEventPath(const char* event, PyObject* args) {
         PyObject* o = PyTuple_GET_ITEM(args, i);
         if (ArgIsInt(o) || o == Py_None) return true; // an fd
         std::string p;
-        if (!PtToString(o, p)) return Deny("path must be a string");
+        if (!PtToString(o, p)) {
+            // shutil's own events carry what the script passed, a Path or os.DirEntry. The open and os.* events
+            // under them carry the text really used, and are checked too, so nothing rests on this text alone.
+            PyObject* text = std::strncmp(event, "shutil.", 7) == 0 ? PyOS_FSPath(o) : nullptr;
+            const bool converted = text && PtToString(text, p);
+            Py_XDECREF(text);
+            if (!converted) return Deny("path must be a string");
+        }
         std::string why;
         if (!CheckPath(s, p, write, why)) {
             std::string msg = std::string("HSPython sandbox: ") + event + " refused: " + why;
@@ -316,32 +323,22 @@ static bool CheckEventPath(const char* event, PyObject* args) {
         }
         return true;
     }
-    if (std::strcmp(event, "sqlite3.connect") == 0) {
-        if (n < 1) return Deny("HSPython sandbox: sqlite3.connect refused: no database");
-        PyObject* db_obj = PyTuple_GET_ITEM(args, 0);
-        if (!db_obj || db_obj == Py_None || ArgIsInt(db_obj)) return Deny("HSPython sandbox: sqlite3.connect refused: database must be a path");
-        std::string db;
-        if (!PtToString(db_obj, db)) return Deny("HSPython sandbox: sqlite3.connect refused: database must be a path");
-        if (db == ":memory:") return true;
-        std::string why;
-        if (!CheckPath(s, db, true, why)) {
-            std::string msg = std::string("HSPython sandbox: sqlite3.connect refused: ") + why;
-            PyErr_SetString(PyExc_PermissionError, msg.c_str());
-            return false;
-        }
-        std::error_code ec;
-        fs::path c = fs::weakly_canonical(fs::path(db), ec);
-        fs::path real = ec ? fs::path(db) : c;
-        return CheckWriteQuota(s, real.generic_string());
-    }
     if (std::strcmp(event, "os.listdir") == 0 || std::strcmp(event, "os.scandir") == 0)
         return check(0, false);
     // glob's second path argument is root_dir (index 2 in both the public and internal event).
     if (std::strcmp(event, "glob.glob") == 0 || std::strcmp(event, "glob.glob/2") == 0)
         return check(0, false) && check(2, false);
-    // pathlib.Path.glob's first argument is a Path object, not a string. It always reaches the
-    // filesystem through os.scandir (checked above), so no extra check is needed here.
-    if (std::strcmp(event, "pathlib.Path.glob") == 0) return true;
+    // These take a Path object, not a string (os.walk takes either). They always reach the filesystem through
+    // os.scandir (checked above), so no extra check is needed here.
+    if (std::strcmp(event, "pathlib.Path.glob") == 0 || std::strcmp(event, "pathlib.Path.rglob") == 0 ||
+        std::strcmp(event, "pathlib.Path.walk") == 0)
+        return true;
+    // os.walk drops an error from os.scandir, so a refused folder would look empty: refuse a string here.
+    if (std::strcmp(event, "os.walk") == 0)
+        return n < 1 || !PyUnicode_Check(PyTuple_GET_ITEM(args, 0)) || check(0, false);
+    // shutil.copy2/copystat/copytree carry extended attributes over on Linux.
+    if (std::strcmp(event, "os.listxattr") == 0 || std::strcmp(event, "os.getxattr") == 0) return check(0, false);
+    if (std::strcmp(event, "os.setxattr") == 0) return check(0, true);
     if (std::strcmp(event, "os.mkdir") == 0 || std::strcmp(event, "os.remove") == 0 ||
         std::strcmp(event, "os.rmdir") == 0 || std::strcmp(event, "os.truncate") == 0 ||
         std::strcmp(event, "os.chmod") == 0 || std::strcmp(event, "os.chown") == 0 ||
@@ -362,28 +359,29 @@ static bool CheckEventPath(const char* event, PyObject* args) {
 
 /* Modules a script may import, by top-level package name. Anything not listed is refused:
  * this is an allow list, not a block list (so modules preloaded into sys.modules such as
- * _winapi, and platform-specific starters such as _posixsubprocess, are covered too). */
+ * _winapi, and platform-specific starters such as _posixsubprocess, are covered too).
+ * tools/bundle_runtime.py reads this list to choose the extension modules a package carries. */
 static bool IsAllowedModule(const char* name) {
     static const char* const kAllowed[] = {
         "__future__", "_abc", "_ast", "_bisect", "_blake2", "_bz2", "_codecs", "_collections",
-        "_collections_abc", "_colorize", "_compat_pickle", "_compression", "_contextvars", "_csv",
-        "_datetime", "_decimal", "_functools", "_hashlib", "_heapq", "_hmac", "_io", "_json",
-        "_locale", "_lzma", "_md5", "_opcode", "_opcode_metadata", "_operator", "_pickle",
-        "_py_warnings", "_queue", "_random", "_sha1", "_sha2", "_sha3", "_sqlite3", "_sre",
-        "_statistics", "_string", "_struct", "_thread", "_tokenize", "_typing", "_types",
-        "_weakref", "_weakrefset", "_zstd", "abc", "annotationlib", "array", "ast", "atexit",
-        "base64", "binascii", "bisect", "builtins", "bz2", "calendar", "cmath", "codeop",
-        "collections", "colorsys", "compression", "configparser", "contextlib", "copy", "copyreg",
-        "csv", "dataclasses", "datetime", "decimal", "difflib", "dis", "encodings", "enum",
-        "errno", "fcntl", "fnmatch", "fractions", "functools", "gc", "genericpath", "getopt",
-        "gettext", "glob", "grp", "gzip", "hashlib", "heapq", "hmac", "html", "imgui", "importlib",
-        "inspect", "io", "itertools", "json", "keyword", "linecache", "locale", "logging", "lzma",
-        "math", "mq", "nt", "ntpath", "numbers", "opcode", "operator", "os", "pathlib", "pickle",
-        "pprint", "posix", "posixpath", "pwd", "queue", "random", "re", "reprlib", "shlex",
-        "shutil", "sqlite3", "sre_compile", "sre_constants", "sre_parse", "stat", "statistics",
-        "string", "struct", "sys", "textwrap", "threading", "time", "token", "tokenize",
-        "traceback", "types", "typing", "unicodedata", "warnings", "weakref", "zipfile",
-        "zipimport", "zlib",
+        "_collections_abc", "_colorize", "_compat_pickle", "_compression", "_contextvars",
+        "_csv", "_datetime", "_decimal", "_functools", "_hashlib", "_heapq", "_hmac", "_io",
+        "_json", "_locale", "_lzma", "_md5", "_opcode", "_opcode_metadata", "_operator",
+        "_pickle", "_py_warnings", "_queue", "_random", "_sha1", "_sha2", "_sha3", "_sre",
+        "_statistics", "_string", "_strptime", "_struct", "_suggestions", "_thread",
+        "_tokenize", "_typing", "_types", "_weakref", "_weakrefset", "_zstd", "abc",
+        "annotationlib", "array", "ast", "atexit", "base64", "binascii", "bisect", "builtins",
+        "bz2", "calendar", "cmath", "codeop", "collections", "colorsys", "compression",
+        "configparser", "contextlib", "copy", "copyreg", "csv", "dataclasses", "datetime",
+        "decimal", "difflib", "dis", "encodings", "enum", "errno", "fcntl", "fnmatch",
+        "fractions", "functools", "gc", "genericpath", "getopt", "gettext", "glob", "grp",
+        "gzip", "hashlib", "heapq", "hmac", "html", "imgui", "importlib", "inspect", "io",
+        "itertools", "json", "keyword", "linecache", "locale", "logging", "lzma", "math", "mq",
+        "nt", "ntpath", "numbers", "opcode", "operator", "os", "pathlib", "pickle", "pprint",
+        "posix", "posixpath", "pwd", "queue", "random", "re", "reprlib", "shlex", "shutil",
+        "sre_compile", "sre_constants", "sre_parse", "stat", "statistics", "string", "struct",
+        "sys", "textwrap", "threading", "time", "token", "tokenize", "traceback", "types",
+        "typing", "unicodedata", "warnings", "weakref", "zipfile", "zipimport", "zlib",
     };
     if (!name || !*name) return false;
     const char* dot = std::strchr(name, '.');
@@ -395,16 +393,18 @@ static bool IsAllowedModule(const char* name) {
 }
 
 /* Audit events a script may raise. Every other event (process starts, dlopen, network,
- * extension loading, adding audit hooks, sqlite load_extension, ...) is refused. */
+ * extension loading, adding audit hooks, ...) is refused. sqlite3 is left out on purpose: ATTACH
+ * DATABASE and VACUUM INTO open files without raising an event the hook could check. */
 static bool IsAllowedEvent(const char* event) {
     static const char* const kAllowed[] = {
         "_thread.start_new_thread", "_thread.start_joinable_thread", "builtins.id", "compile",
         "exec", "function.__new__", "glob.glob", "glob.glob/2", "import", "marshal.loads",
-        "object.__getattr__", "object.__setattr__", "open", "os.chmod", "os.chown", "os.link",
-        "os.listdir", "os.mkdir", "os.rename", "os.remove", "os.rmdir", "os.scandir",
-        "os.symlink", "os.truncate", "os.utime", "pathlib.Path.glob", "shutil.copymode",
-        "shutil.copystat", "shutil.copyfile", "shutil.copytree", "shutil.move", "shutil.rmtree",
-        "sqlite3.connect", "sqlite3.connect/handle", "sys._getframe", "sys._getframemodulename",
+        "object.__getattr__", "object.__setattr__", "open", "os.chmod", "os.chown",
+        "os.getxattr", "os.link", "os.listdir", "os.listxattr", "os.mkdir", "os.rename",
+        "os.remove", "os.rmdir", "os.scandir", "os.setxattr", "os.symlink", "os.truncate",
+        "os.utime", "os.walk", "pathlib.Path.glob", "pathlib.Path.rglob", "pathlib.Path.walk",
+        "shutil.copymode", "shutil.copystat", "shutil.copyfile", "shutil.copytree",
+        "shutil.move", "shutil.rmtree", "sys._getframe", "sys._getframemodulename",
         "sys.unraisablehook", "time.sleep",
     };
     for (const char* e : kAllowed)
@@ -566,6 +566,10 @@ static const char* const kSandboxBootstrap =
     "_mq_sys.addaudithook = _mq_refuse_addaudithook\n"
     "_mq_sys.modules.pop('_winapi', None)\n"
     "import shutil as _mq_shutil\n"
+    // rmtree's faster form names files relative to an open folder, which the hook refuses; use its plain-path form.
+    "_mq_shutil._use_fd_functions = False\n"                                 // read by 3.13 and older
+    "if hasattr(_mq_shutil, '_rmtree_impl'):\n"                              // chosen on import by 3.14
+    "    _mq_shutil._rmtree_impl = _mq_shutil._rmtree_unsafe\n"
     "_mq_wapi = _mq_sys.modules.get('_winapi')\n"
     "if _mq_wapi is not None:\n"
     "    for _mq_n in list(dir(_mq_wapi)):\n"

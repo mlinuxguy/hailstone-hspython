@@ -58,6 +58,9 @@ struct Script {
     std::thread thread;
     std::atomic<bool> stop{false};
     std::atomic<bool> finished{false};
+    /* The script's own code has ended and its callbacks were dropped. A thread it left running may not register
+     * new ones: nothing would remove them before the Script is freed. Set and read with the GIL held. */
+    std::atomic<bool> main_done{false};
     /* Python threads started by this script (threading.Thread etc.) that still hold an owner
      * token. The Script is kept alive until they have all exited. */
     std::atomic<int> child_threads{0};
@@ -111,6 +114,9 @@ extern thread_local bool tl_thread_owned;
  * script context and refuses every audited event on a thread without one. Plugin code
  * must therefore never run script callbacks while it is setting up or tearing down. */
 extern std::atomic<uint64_t> g_lend_epoch;
+/* This thread is the client's own, running Python code (a draw callback). It must never wait for a tick: only this
+ * thread can lend one, so the client would hang. */
+extern thread_local bool tl_on_client;
 
 /* True while this thread holds a tick the client is actually lending. A script that
  * overran its tick (the client timed the lend out) sees InTick() false and its host
@@ -128,6 +134,12 @@ void UnbindThreadOwner();
 void PushEvent(int kind, const char* text);
 std::deque<Event> TakeEvents(Script* script);
 void LogPythonError(const char* where);
+/* The exception as text, with its traceback when the traceback module is usable (GIL held; the script's context set). */
+std::string FormatException(PyObject* type, PyObject* value, PyObject* tb);
+/* True for a script that may still register callbacks; otherwise sets RuntimeError. */
+bool CanRegisterCallbacks();
+/* Text from the client as a str. Bad or cut-off UTF-8 becomes U+FFFD instead of raising. */
+PyObject* ClientText(const char* text);
 int DispatchEventsFor(Script* s); /* mq_module.cpp */
 
 /* ImguiModule.cpp: drop a finished script's draw callbacks (GIL held); drop all on shutdown (takes the GIL). */
@@ -136,7 +148,7 @@ void ImguiShutdown();
 
 } // namespace pyhost
 
-/* Defined in mq_module.cpp / ImguiModule.cpp; registered with PyImport_AppendInittab. */
+/* Defined in mq_module.cpp / ImguiModule.cpp; put in sys.modules by Interface::Start. */
 PyObject* CreateMqModule();
 PyObject* CreateImguiModule();
 PyObject* CreateMqImguiNamespace();

@@ -40,6 +40,20 @@ with `~/hailstone-keys/author.key`. `tools/release.sh manifest <version> windows
 linux-arm64=<stage-or-zip>` combines packages built on different machines into one signed multi-platform release;
 `tools/release.sh package <version>` builds and packs without signing on a host that does not hold the key.
 
+## Test
+
+`tests/host_test.cpp` loads the built plugin over a stand-in for the client and runs small scripts in it: the `mq` calls,
+draw callbacks, the standard library, reloading, and unloading while a script still runs. It does not test what the
+script restrictions refuse.
+
+```sh
+cmake -S . -B build -DHSPYTHON_TESTS=ON -DHAILSTONE_CLIENT_DIR=../hailstone-client
+cmake --build build
+ctest --test-dir build --output-on-failure
+```
+
+On Windows, stage the runtime beside the library first: `python tools/bundle_runtime.py <Python prefix> build/hspython/python`.
+
 ## Use
 
 Start the plugin (it registers `/python`), then run a script:
