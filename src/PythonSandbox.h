@@ -5,9 +5,10 @@
  * scripts/python_modules/), the Python runtime's own files (stdlib and extension
  * modules from sys.path), and scripts/config/<script name>/ (read and write). Every other path is refused,
  * including via a link, another spelling of the folder, or a relative path that
- * would land outside it. Network, subprocess and native-code escapes are refused
- * too. Enforcement is a CPython audit hook (PEP 578) installed for the life of the
- * interpreter; relative paths in open()/pathlib resolve to the script's config folder,
+ * would land outside it, as are network access, processes and native code of a
+ * script's own. This is a guardrail, not a security boundary: enforcement is a
+ * CPython audit hook (PEP 578) inside the same process, which a determined script
+ * can get around. It is installed for the life of the interpreter; relative paths in open()/pathlib resolve to the script's config folder,
  * mirroring Lua's mq.configDir handling.
  */
 #ifndef HSPYTHON_SANDBOX_H
@@ -17,7 +18,7 @@
 
 namespace pyhost {
 
-// Limits, matching Lua's config folder quotas (src/mq/lua_script.h).
+// Limits checked when a script opens a file for writing (not as it writes), matching Lua's config folder quotas (src/mq/lua_script.h).
 inline constexpr std::size_t kMaxConfigFileBytes = 8u << 20;
 inline constexpr std::size_t kMaxConfigFiles = 1000;
 inline constexpr std::uintmax_t kMaxConfigBytes = 64u << 20;

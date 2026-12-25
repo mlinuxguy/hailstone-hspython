@@ -27,22 +27,34 @@ import sys
 import zipfile
 
 # Standard-library parts that a macro runtime never imports. Dropping them keeps the add-on small; the modules that
-# matters for a macro (threading, json, re, datetime, sqlite3 via DLLs, _socket is blocked by the sandbox anyway) all
-# stay.
+# matter for a macro (threading, json, re, datetime) all stay.
 SKIP_LIB_DIRS = {
     "__pychache__", "__pycache__", "test", "tests", "idlelib", "tkinter", "turtledemo", "ensurepip", "venv",
-    "lib2to3", "pydoc_data", "site-packages", "dist-packages", "unittest/test", "ctypes/test", "sqlite3/test",
+    "lib2to3", "pydoc_data", "site-packages", "dist-packages", "unittest/test", "ctypes", "sqlite3",
     "concurrent", "asyncio", "http", "urllib", "xmlrpc", "ftplib", "smtplib", "imaplib", "poplib", "nntplib",
     "telnetlib", "webbrowser", "multiprocessing", "dbm", "wsgiref", "distutils", "email/test", "encodings/test",
 }
 # Extension modules that pull in Tk, Tcl or the test suite; they cost size and are never used by macros.
 SKIP_PYD_PREFIXES = ("_tkinter", "_test", "_ctypes_test", "tcl", "tk", "_ssl", "_hashlib")
-SKIP_DLL_PREFIXES = ("tcl", "tk", "python3", "python_lib", "vcruntime", "ucrtbase", "api-ms-",
+SKIP_DLL_PREFIXES = ("sqlite3", "libffi", "tcl", "tk", "python3", "python_lib", "vcruntime", "ucrtbase", "api-ms-",
                      "libcrypto", "libssl")
 # Linux lib-dynload modules that pull in Tk/Tcl or ncurses, which the bundle does not carry.
 SKIP_SO_PREFIXES = ("_tkinter", "_test", "_ctypes_test", "_curses", "tcl", "tk", "_ssl", "_hashlib")
 # Python files/data a macro runtime may import from the standard library.
 KEEP_SUFFIXES = (".py", ".txt", ".dat", ".json", ".cfg", ".pyi")
+
+
+def allowed_modules():
+    """The modules scripts may import (IsAllowedModule in src/PythonSandbox.cpp). An extension module outside it could
+    only be dead weight in the package, and would need the notices of the libraries built into it."""
+    path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src", "PythonSandbox.cpp")
+    with open(path, encoding="utf-8") as f:
+        text = f.read()
+    m = re.search(r"static bool IsAllowedModule\b.*?kAllowed\[\] = \{(.*?)\};", text, re.S)
+    names = set(re.findall(r'"([^"]+)"', m.group(1))) if m else set()
+    if not names:
+        die("no module allow list in %s" % path)
+    return names
 
 
 def die(msg):
@@ -135,11 +147,14 @@ def bundle_linux(prefix, out, with_tests):
     # Extension modules: skip Tk/Tcl and curses, whose shared libraries the bundle does not carry.
     src_dyn = os.path.join(src_lib, "lib-dynload")
     n_dyn = 0
+    allowed = allowed_modules()
     if os.path.isdir(src_dyn):
         os.makedirs(dst_dyn, exist_ok=True)
         for name in sorted(os.listdir(src_dyn)):
             low = name.lower()
             if not low.endswith(".so") or low.startswith(SKIP_SO_PREFIXES):
+                continue
+            if name.split(".")[0] not in allowed and not with_tests:
                 continue
             copy(os.path.join(src_dyn, name), os.path.join(dst_dyn, name))
             n_dyn += 1
@@ -210,6 +225,7 @@ def main():
     out_dlls = os.path.join(out, "DLLs")
     os.makedirs(out_dlls)
     n_dlls = 0
+    allowed = allowed_modules()
     if os.path.isdir(src_dlls):
         for name in sorted(os.listdir(src_dlls)):
             low = name.lower()
@@ -217,6 +233,8 @@ def main():
                 if not with_tests and low.startswith(SKIP_PYD_PREFIXES):
                     continue
                 if low.startswith("_tkinter") or low.startswith("_test"):
+                    continue
+                if name.split(".")[0] not in allowed and not with_tests:
                     continue
                 copy(os.path.join(src_dlls, name), os.path.join(out_dlls, name))
                 n_dlls += 1
