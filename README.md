@@ -40,6 +40,11 @@ with `~/hailstone-keys/author.key`. `tools/release.sh manifest <version> windows
 linux-arm64=<stage-or-zip>` combines packages built on different machines into one signed multi-platform release;
 `tools/release.sh package <version>` builds and packs without signing on a host that does not hold the key.
 
+Build the Linux package in Ubuntu 24.04 (the client's `tools/docker/linux.Dockerfile` image), on its own architecture:
+`tools/build_runtime_linux.sh <dir>` builds its Python from pinned sources, without OpenSSL, and
+`PYTHON_ROOT=<dir>/install tools/release.sh package <version>` packs it. `release.sh` refuses a package that needs a
+newer glibc or libstdc++ than 24.04's, or that has OpenSSL or SQLite in it (`tools/check_package.py`).
+
 ## Test
 
 `tests/host_test.cpp` loads the built plugin over a stand-in for the client and runs small scripts in it: the `mq` calls,

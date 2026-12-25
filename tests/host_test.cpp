@@ -371,6 +371,58 @@ threading.Thread(target=late).start()
          std::this_thread::sleep_for(std::chrono::seconds(2));
          Check(true, "the script's thread ended after the unload");
      }},
+    {"restrictions", [](const std::string& lib) {
+         /* What the audit hook refuses. The marker paths are inside the work tree but outside the script's
+          * config folder; if any attempt leaked, the file would be found below and this case would fail. */
+         Plugin p(lib);
+         RunToEnd(p, "restrict", std::string(kPrelude) + R"PY(
+import os, sys, gc, io, marshal, threading, importlib.util
+from importlib.machinery import ExtensionFileLoader
+cfg = mq.config_dir()
+tree = os.path.dirname(os.path.dirname(cfg))     # .../scripts
+def mk(name): return os.path.join(tree, "python", "MARKER_" + name)   # read-only scripts dir
+for m in ("socket","ssl","subprocess","ctypes","_ctypes","_socket","_ssl","_posixsubprocess",
+          "multiprocessing","urllib","http","mmap","sqlite3","select","platform","webbrowser"):
+    check("import %s refused" % m, raises(PermissionError, __import__, m))
+check("open outside the config folder refused", raises(PermissionError, lambda q: open(q, "w"), mk("a")))
+check("io.FileIO outside refused", raises(PermissionError, io.FileIO, mk("b"), "w"))
+check("opener= to an outside file refused",
+      raises(PermissionError, lambda: open("in.txt", "w",
+             opener=lambda q, f: os.open(mk("c"), os.O_CREAT | os.O_WRONLY, 0o644))))
+check("os.system refused", raises(PermissionError, os.system, "touch " + mk("d")))
+check("os.open writing outside refused",
+      raises(PermissionError, os.open, mk("e"), os.O_CREAT | os.O_WRONLY, 0o644))
+check("os.chdir refused", raises(PermissionError, os.chdir, tree))
+check("sys.addaudithook refused", raises(PermissionError, sys.addaudithook, lambda *a: None))
+check("gc.get_objects refused (no object-graph walk)", raises(PermissionError, gc.get_objects))
+check("marshal.dumps refused", raises(PermissionError, marshal.dumps, 1))
+import _decimal, shutil                           # a bundled extension module, to copy under a .dat name
+dst = os.path.join(cfg, "renamed.dat")
+shutil.copyfile(_decimal.__file__, dst)
+def load_native():
+    ld = ExtensionFileLoader("_decimal", dst)
+    m = importlib.util.module_from_spec(importlib.util.spec_from_loader("_decimal", ld))
+    ld.exec_module(m)
+check("a native module loaded from the config folder refused", raises(PermissionError, load_native))
+res = {}
+def worker():
+    res["imp"] = "refused" if raises(PermissionError, __import__, "socket") else "ALLOWED"
+    res["write"] = "refused" if raises(PermissionError, lambda: open(mk("t"), "w")) else "ALLOWED"
+def_t = threading.Thread(target=worker); def_t.start(); def_t.join()
+check("a thread a script starts inherits the sandbox (import)", res.get("imp") == "refused")
+check("a thread a script starts inherits the sandbox (write)", res.get("write") == "refused")
+import json                                        # the allow list still works for ordinary modules
+check("an allowed module still imports", json.loads("[1, 2]") == [1, 2])
+ok = os.path.join(cfg, "ok.txt"); open(ok, "w").write("x")
+check("a write inside the config folder still works", os.path.exists(ok))
+mq.log("done")
+)PY");
+         int markers = 0;
+         for (auto& e : fs::recursive_directory_iterator(fs::path(g_config).parent_path().parent_path()))
+             if (e.path().filename().string().rfind("MARKER_", 0) == 0) ++markers;
+         Check(markers == 0, "no refused write left a marker file in the work tree");
+         p.Unload();
+     }},
 };
 
 } // namespace
