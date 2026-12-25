@@ -13,7 +13,7 @@
 #   IMGUI             Dear ImGui 1.93.0 sources (default <HAILSTONE_CLIENT>/build/_deps/imgui-src)
 #   PYTHON_ROOT       Python prefix for CMake FindPython3 (optional; otherwise CMake's default search)
 #   PYTHON_RUNTIME    installed CPython prefix whose runtime is bundled in the package (default PYTHON_ROOT);
-#                     Windows uses a Python 3.13 x64 install, Linux uses an aarch64 CPython 3.14 install
+#                     Windows uses a Python 3.13 x64 install, Linux one made by tools/build_runtime_linux.sh
 #   CMAKE             cmake executable (default: cmake on PATH)
 #   HAILSTONE_SIGN    hailstone_sign executable (default: client build folder)
 #   ADDON_KEY         signing key (default ~/hailstone-keys/author.key; create once with: hailstone_sign keygen)
@@ -24,53 +24,6 @@ usage() {
   exit 2
 }
 die() { echo "release: $*" >&2; exit 1; }
-
-# The client's Linux releases are built on Ubuntu 24.04 (glibc 2.39), so an add-on built on a newer
-# toolchain (a plugin .so needing GLIBC_2.40+) will not load there. MAX_GLIBC is the highest symbol
-# version a bundled ELF may require. Override it only to match the oldest client build host.
-MAX_GLIBC=${MAX_GLIBC:-2.39}
-
-ver_le() { [ "$(printf '%s\n%s\n' "$1" "$2" | sort -V | head -1)" = "$1" ]; }
-
-max_glibc() { objdump -T "$1" 2>/dev/null | grep -oE 'GLIBC_[0-9]+\.[0-9]+' | sed 's/GLIBC_//' | sort -V | tail -1; }
-
-# Refuse an ELF (plugin or bundled runtime library) that needs a glibc newer than MAX_GLIBC. objdump
-# reads ELF of any architecture, so this holds when combining cross-built stages in manifest mode too.
-check_glibc_file() {
-  local f=$1 need
-  objdump -f "$f" 2>/dev/null | grep -q 'file format elf' || return 0
-  need=$(max_glibc "$f")
-  [ -n "$need" ] || return 0
-  if ! ver_le "$need" "$MAX_GLIBC"; then
-    die "$f requires GLIBC_$need (> $MAX_GLIBC); build it on the client's build host (Ubuntu 24.04) or an older one"
-  fi
-}
-
-# OpenSSL (Apache-2.0) is incompatible with this plugin's GPL-2.0-only licence and must not ship in the
-# package. python-build-standalone statically links OpenSSL into libpython; use an OpenSSL-free runtime
-# (tools/build_runtime_linux.sh, or a build with _ssl/_hashlib disabled). THIRD_PARTY_NOTICES.txt states
-# OpenSSL is not bundled, so this keeps that notice honest.
-check_no_openssl() {
-  local dir=$1 hit
-  [ -d "$dir" ] || return 0
-  hit=$(grep -rlIE 'OpenSSL [0-9]+\.[0-9]+\.[0-9]+' "$dir" 2>/dev/null || true)
-  # grep -I skips binaries; scan binaries explicitly with strings.
-  local f
-  while IFS= read -r f; do
-    if strings -a "$f" 2>/dev/null | grep -qE 'OpenSSL [0-9]+\.[0-9]+\.[0-9]+'; then hit="$hit $f"; fi
-  done < <(find "$dir" -type f \( -name '*.so' -o -name '*.so.*' -o -name '*.dll' -o -name '*.pyd' -o -name '*.dylib' \))
-  if [ -n "${hit// /}" ]; then
-    die "OpenSSL is bundled in: $hit -- use an OpenSSL-free Python runtime (tools/build_runtime_linux.sh); it is Apache-2.0 and conflicts with GPL-2.0-only"
-  fi
-}
-
-# Run every package-content check on a staged platform folder (the plugin lib and its bundled python/).
-verify_stage() {
-  local platform=$1 dir=$2 f
-  echo "release: checking $platform package in $dir (MAX_GLIBC=$MAX_GLIBC)"
-  while IFS= read -r f; do check_glibc_file "$f"; done < <(find "$dir" -type f \( -name '*.so' -o -name '*.so.*' \))
-  check_no_openssl "$dir"
-}
 
 mode=build
 case "${1:-}" in
@@ -141,7 +94,7 @@ PY
       src=$dest
     fi
     [ -d "$src/python" ] || die "$p stage has no bundled python/ runtime: $src"
-    verify_stage "$p" "$src"
+    python3 "$(native "$here")/tools/check_package.py" "$(native "$src")" || die "$p package refused"
     stage_args+=(--platform "$p=$(native "$src")")
   done
 else
@@ -170,6 +123,12 @@ else
   fi
   if [ -n "${PYTHON_ROOT:-}" ]; then
     configure+=(-DPython3_ROOT_DIR="$PYTHON_ROOT" -DPython3_FIND_STRATEGY=LOCATION)
+    # Ubuntu 24.04's CMake (3.28) does not look for a Python as new as 3.14, so name its files.
+    for pylib in "$PYTHON_ROOT"/lib/libpython3.*.so; do
+      [ -f "$pylib" ] || continue
+      pyver=${pylib##*/libpython}
+      configure+=(-DPython3_LIBRARY="$pylib" -DPython3_INCLUDE_DIR="$PYTHON_ROOT/include/python${pyver%.so}")
+    done
   fi
   "$cmake" "${configure[@]}"
   "$cmake" --build "$(native "$build")" --config Release
@@ -199,7 +158,7 @@ else
       bundles=(--bundles "python=native")
       ;;
   esac
-  verify_stage "$platform" "$stage"
+  python3 "$(native "$here")/tools/check_package.py" "$(native "$stage")" || die "$platform package refused"
   stage_args=(--platform "$platform=$(native "$stage")")
 fi
 

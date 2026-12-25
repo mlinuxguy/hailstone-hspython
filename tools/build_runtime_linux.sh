@@ -1,50 +1,59 @@
 #!/usr/bin/env bash
-# Build a CPython runtime for the Linux HSPython package that
-#   - runs on the client's oldest supported glibc (Ubuntu 24.04, glibc 2.39), and
-#   - links no OpenSSL (its Apache-2.0 licence conflicts with this plugin's GPL-2.0-only; and HSPython
-#     allows neither sockets nor network imports, so _ssl/_hashlib are not needed).
+# Builds the CPython that the Linux packages carry, from pinned sources:
 #
-# python-build-standalone (astral) statically links OpenSSL into libpython and is built on a newer
-# toolchain, so it fails both points; build from source instead, on the same host/arch as the plugin.
+#   tools/build_runtime_linux.sh <out-dir>       then: PYTHON_ROOT=<out-dir>/install tools/release.sh package <version>
 #
-#   tools/build_runtime_linux.sh <python-version> <out-prefix>
-#     e.g. tools/build_runtime_linux.sh 3.14.11 "$PWD/pyrt"
-#
-# Run it in the client's Linux build container for the target architecture (docs/ci.md), e.g. for arm64:
-#   docker run --rm -v "$PWD:/w" -w /w hailstone-compose-linux:24.04-arm64 tools/build_runtime_linux.sh 3.14.11 /w/pyrt
-# Then point the release at it:  PYTHON_ROOT=<out>/install PYTHON_RUNTIME=<out>/install tools/release.sh <ver>
+# Run it in Ubuntu 24.04 (the client's tools/docker/linux.Dockerfile image has all it needs), on the package's own
+# architecture; tools/release.sh must run there too, so both work on 24.04's glibc. python-build-standalone's builds do
+# not fit: their libpython has OpenSSL (Apache-2.0, not compatible with GPL-2.0-only) and SQLite linked into it.
+# zlib, bzip2, liblzma and Zstandard are linked statically, so the package needs none of them on a player's machine.
+#   JOBS   parallel jobs (default: every core)
 set -euo pipefail
-ver=${1:?usage: build_runtime_linux.sh <python-version> <out-prefix>}
-out=${2:?usage: build_runtime_linux.sh <python-version> <out-prefix>}
-mm=${ver%.*}                       # 3.14.11 -> 3.14
-out=$(mkdir -p "$out" && cd "$out" && pwd)
-src=$out/src; prefix=$out/install
-rm -rf "$src" "$prefix"; mkdir -p "$src"
+out=${1:?usage: tools/build_runtime_linux.sh <out-dir>}
+mkdir -p "$out"
+out=$(cd "$out" && pwd)
+jobs=${JOBS:-$(nproc)}
+prefix=$out/install
+deps=$out/deps
+rm -rf "$prefix" "$deps" "$out/src"
+mkdir -p "$out/src" "$out/download"
 
-url="https://www.python.org/ftp/python/$ver/Python-$ver.tar.xz"
-echo "build_runtime_linux: fetching $url"
-curl -fsSL "$url" | tar -xJ -C "$src" --strip-components=1
+fetch() { # <url> <sha256> <folder>
+  local file=$out/download/${1##*/}
+  [ -f "$file" ] || python3 -c 'import sys, urllib.request; urllib.request.urlretrieve(sys.argv[1], sys.argv[2])' "$1" "$file"
+  echo "$2  $file" | sha256sum -c -
+  mkdir "$out/src/$3"
+  tar xf "$file" -C "$out/src/$3" --strip-components=1
+}
+fetch https://www.python.org/ftp/python/3.14.11/Python-3.14.11.tar.xz \
+  700b6544c39dab58dcde2d9358e77a3408995aa1bf9fa6eb51105432fe4e6335 python
+fetch https://github.com/madler/zlib/releases/download/v1.4/zlib-1.4.tar.xz \
+  4f11c512053d7bab8d9e9b89bde3575add3e4c50a383b42ef6cb837035fc5a7c zlib
+fetch https://sourceware.org/pub/bzip2/bzip2-1.0.8.tar.gz \
+  ab5a03176ee106d3f0fa90e381da478ddae405918153cca248e682cd0c4a2269 bzip2
+fetch https://github.com/tukaani-project/xz/releases/download/v5.8.5/xz-5.8.5.tar.xz \
+  753b33d20371fc0765e202763ef7771000b255fcb0b73951cf8c2baa86be47d2 xz
+fetch https://github.com/facebook/zstd/releases/download/v1.6.0/zstd-1.6.0.tar.gz \
+  2ba599ae2a257976278e7e71e998433a387bfd18aa7b78678229fd5d84f5e9b8 zstd
 
-cd "$src"
-# Disable the OpenSSL-backed modules so no OpenSSL is linked. _hashlib and _ssl go; hashlib falls back to
-# the built-in _md5/_sha1/_sha2/_sha3/_blake2 (all on the HSPython allow list). No _ssl, no _socket need.
-cat > Modules/Setup.local <<'EOF'
-*disabled*
-_ssl
-_hashlib
-EOF
-# --enable-shared for libpython<mm>.so.1.0 (the plugin's $ORIGIN/python/lib RUNPATH loads it);
-# --with-openssl is deliberately omitted and the modules above are disabled.
-./configure --prefix="$prefix" --enable-shared --without-static-libpython \
-  --with-ensurepip=no LDFLAGS="-Wl,-rpath,\$ORIGIN"
-make -j"$(nproc)"
+(cd "$out/src/zlib" && CFLAGS="-O2 -fPIC" ./configure --static --prefix="$deps" && make -j"$jobs" libz.a && make install)
+(cd "$out/src/bzip2" && make -j"$jobs" CFLAGS="-O2 -fPIC -D_FILE_OFFSET_BITS=64" libbz2.a &&
+  install -Dm644 libbz2.a "$deps/lib/libbz2.a" && install -Dm644 bzlib.h "$deps/include/bzlib.h")
+(cd "$out/src/xz" && ./configure --prefix="$deps" --disable-shared --with-pic --disable-nls --disable-doc \
+  --disable-xz --disable-xzdec --disable-lzmadec --disable-lzmainfo --disable-scripts && make -j"$jobs" install)
+make -C "$out/src/zstd/lib" -j"$jobs" CFLAGS="-O2 -fPIC" PREFIX="$deps" install-static install-includes
+
+cd "$out/src/python"
+# Nothing a script may not import, whatever the build machine has headers for.
+printf '%s\n' '*disabled*' _ssl _hashlib _sqlite3 _ctypes _curses _curses_panel _dbm _gdbm _tkinter _uuid readline \
+  > Modules/Setup.local
+d="-I$deps/include"
+# --exclude-libs keeps the static libraries' symbols out of the client's process.
+./configure --prefix="$prefix" --enable-shared --with-ensurepip=no --disable-test-modules --enable-optimizations \
+  ZLIB_CFLAGS="$d" ZLIB_LIBS="$deps/lib/libz.a" BZIP2_CFLAGS="$d" BZIP2_LIBS="$deps/lib/libbz2.a" \
+  LIBLZMA_CFLAGS="$d" LIBLZMA_LIBS="$deps/lib/liblzma.a" LIBZSTD_CFLAGS="$d" LIBZSTD_LIBS="$deps/lib/libzstd.a" \
+  LDFLAGS="-Wl,--exclude-libs,ALL"
+make -j"$jobs"
 make install
-
-lib="$prefix/lib/libpython$mm.so.1.0"
-[ -f "$lib" ] || { echo "build_runtime_linux: no $lib" >&2; exit 1; }
-if strings -a "$lib" | grep -qE 'OpenSSL [0-9]+\.[0-9]+\.[0-9]+'; then
-  echo "build_runtime_linux: OpenSSL is still linked into $lib -- check Modules/Setup.local" >&2
-  exit 1
-fi
-need=$(objdump -T "$lib" 2>/dev/null | grep -oE 'GLIBC_[0-9]+\.[0-9]+' | sed 's/GLIBC_//' | sort -V | tail -1)
-echo "build_runtime_linux: built $lib (no OpenSSL; max GLIBC_$need). Use PYTHON_ROOT=$prefix PYTHON_RUNTIME=$prefix"
+find "$prefix/lib" -name '*.so*' -type f -exec sh -c 'chmod u+w "$1" && strip --strip-unneeded "$1"' _ {} \;
+echo "Python runtime in $prefix"
