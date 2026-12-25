@@ -8,7 +8,7 @@
 # HAILSTONE_CLIENT_DIR is a checkout of hailstone-client that has been configured once (its build/_deps/imgui-src
 # holds the client's Dear ImGui sources); the client's sdk/ is the only part of its code the plugin compiles against.
 cmake_minimum_required(VERSION 3.24)
-project(hspython VERSION 0.1.5 LANGUAGES CXX)
+project(hspython VERSION 0.1.6 LANGUAGES CXX)
 
 set(HAILSTONE_CLIENT_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../hailstone-client" CACHE PATH
     "A checkout of hailstone-client (its sdk/ and its Dear ImGui 1.93.0 sources)")
